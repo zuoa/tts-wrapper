@@ -8,6 +8,8 @@
 # Optional custom JetPack 6 base image:
 #   docker build --build-arg BASE_IMAGE=dustynv/l4t-pytorch:r36.4.0 -t qwen3-tts-jetson:latest .
 
+ARG BASE_IMAGE=dustynv/l4t-pytorch:r36.4.0
+
 # ---------- Stage 1: Build React Frontend ----------
 FROM node:22-slim AS frontend-builder
 WORKDIR /frontend
@@ -17,7 +19,6 @@ COPY frontend/ ./
 RUN npm run build
 
 # ---------- Stage 2: Jetson Orin L4T Runtime ----------
-ARG BASE_IMAGE=dustynv/l4t-pytorch:r36.4.0
 FROM ${BASE_IMAGE} AS runtime
 
 ARG PIP_INDEX_URL=https://pypi.org/simple
