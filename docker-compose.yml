@@ -1,15 +1,10 @@
 # ==============================================================================
-# Docker Compose for NVIDIA Jetson Orin (JetPack 6.x / L4T R36.x)
+# Docker Compose for NVIDIA Jetson Orin (JetPack 6.x / L4T R36.x, ARM64)
+# Pulls pre-built remote image from GitHub Container Registry (GHCR)
 # ==============================================================================
 services:
   qwen3-tts:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        BASE_IMAGE: ${JETSON_BASE_IMAGE:-dustynv/l4t-pytorch:r36.4.0}
-        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
-    image: qwen3-tts-jetson:latest
+    image: ${TTS_IMAGE:-ghcr.io/zuoa/tts-wrapper:jetson-latest}
     container_name: qwen3-tts
     restart: unless-stopped
     # Required on Jetson Orin for GPU acceleration & unified memory sharing

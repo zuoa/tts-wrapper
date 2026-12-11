@@ -1,14 +1,10 @@
 # ==============================================================================
 # Docker Compose for x86_64 CUDA GPU Servers
+# Pulls pre-built remote image from GitHub Container Registry (GHCR)
 # ==============================================================================
 services:
   qwen3-tts:
-    build:
-      context: .
-      dockerfile: Dockerfile.cuda
-      args:
-        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
-    image: qwen3-tts-cuda:latest
+    image: ${TTS_CUDA_IMAGE:-ghcr.io/zuoa/tts-wrapper:cuda-latest}
     container_name: qwen3-tts
     restart: unless-stopped
     ipc: host

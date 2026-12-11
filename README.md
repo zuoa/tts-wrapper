@@ -51,10 +51,17 @@ cp .env.example .env
 #   TTS_DEFAULT_MODEL=Qwen/Qwen3-TTS-12Hz-0.6B-Base
 ```
 
-### 3. 一键构建并启动容器
+### 3. 直接拉取远程镜像启动容器（无需在 Jetson 本机构建）
+GitHub Actions 会在每次推送到 `main` 分支或发布 `v*.*.*` Tag 时自动构建并推送镜像到 GHCR：
+- **Jetson Orin (ARM64)**：`ghcr.io/zuoa/tts-wrapper:jetson-latest`
+- **x86_64 CUDA**：`ghcr.io/zuoa/tts-wrapper:cuda-latest`
+
 ```bash
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
+> 若仓库为私有仓库，首次拉取前请先登录 GHCR：`echo $GHCR_TOKEN | docker login ghcr.io -u zuoa --password-stdin`；若仓库为公开仓库，请在 GitHub 仓库右侧 **Packages** 中将 `tts-wrapper` 设为 Public 即可免登录拉取。
+
 启动后访问：
 - Web 控制台：`http://<JETSON_IP>:8000`
 - Swagger API 文档：`http://<JETSON_IP>:8000/docs`
@@ -69,7 +76,8 @@ docker compose up -d --build
 
 ### x86_64 CUDA GPU 服务器部署
 ```bash
-docker compose -f docker-compose.cuda.yml up -d --build
+docker compose -f docker-compose.cuda.yml pull
+docker compose -f docker-compose.cuda.yml up -d
 ```
 
 ---
