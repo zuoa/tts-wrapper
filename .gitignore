@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.tsbuildinfo
+.venv/
+venv/
+.pytest_cache/
+data/
+.env
+frontend/node_modules/
+frontend/dist/
+.DS_Store
+*.wav
+*.mp3
+*.flac
+*.ogg

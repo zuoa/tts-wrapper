@@ -1,0 +1,16 @@
+# Jetson Orin (JetPack 6 / L4T R36.x) dependencies
+# Note: torch & torchaudio are pre-installed in the L4T base image (or installed from Jetson AI Lab PyPI).
+# Do NOT let pip overwrite L4T CUDA-enabled torch with CPU wheels from PyPI.
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-multipart>=0.0.12
+huggingface-hub>=0.26.0
+hf-transfer>=0.1.8
+numpy>=1.26.0,<2.0.0
+soundfile>=0.12.1
+scipy>=1.11.0
+httpx>=0.27.0
+accelerate>=1.0.0
+qwen-tts>=0.0.5
