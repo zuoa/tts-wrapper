@@ -15,6 +15,7 @@ services:
       - HF_TOKEN=${HF_TOKEN:-}
       - TTS_DEFAULT_MODEL=${TTS_DEFAULT_MODEL:-Qwen/Qwen3-TTS-12Hz-0.6B-Base}
       - TTS_ENGINE=${TTS_ENGINE:-qwen3}
+      - TTS_USE_FASTER_ENGINE=${TTS_USE_FASTER_ENGINE:-true}
       - TTS_AUTO_LOAD=${TTS_AUTO_LOAD:-true}
       - TTS_API_KEYS=${TTS_API_KEYS:-}
     volumes:

@@ -62,7 +62,7 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {activeTab === 'playground' && (
+        <div className={activeTab === 'playground' ? '' : 'hidden'}>
           <PlaygroundTab
             systemInfo={systemInfo}
             voices={voices}
@@ -70,9 +70,9 @@ export const App: React.FC = () => {
             onSelectVoice={setSelectedVoiceId}
             onNavigate={setActiveTab}
           />
-        )}
+        </div>
 
-        {activeTab === 'voices' && (
+        <div className={activeTab === 'voices' ? '' : 'hidden'}>
           <VoicesTab
             systemInfo={systemInfo}
             voices={voices}
@@ -82,19 +82,19 @@ export const App: React.FC = () => {
               setActiveTab('playground')
             }}
           />
-        )}
+        </div>
 
-        {activeTab === 'models' && (
+        <div className={activeTab === 'models' ? '' : 'hidden'}>
           <ModelsTab modelsData={modelsData} onModelsChanged={refreshAll} />
-        )}
+        </div>
 
-        {activeTab === 'api' && (
+        <div className={activeTab === 'api' ? '' : 'hidden'}>
           <ApiDocsTab
             systemInfo={systemInfo}
             voices={voices}
             selectedVoiceId={selectedVoiceId}
           />
-        )}
+        </div>
       </main>
     </div>
   )

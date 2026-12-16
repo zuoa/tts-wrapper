@@ -164,13 +164,20 @@ class MockTTSEngine(BaseTTSEngine):
 
 
 class Qwen3TTSEngine(BaseTTSEngine):
-    """Production Qwen3-TTS inference engine with voice clone prompt caching."""
+    """Production Qwen3-TTS inference engine with faster-qwen3-tts (CUDA Graphs) and qwen-tts fallback."""
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
         self._model: Any = None
         self._device: str = "cpu"
+        self._dtype: Any = None
+        self._attn_impl: str = "sdpa"
+        self._using_faster: bool = False
         self._prompt_cache: dict[str, tuple[str, Any]] = {}
+
+    @property
+    def engine_name(self) -> str:
+        return "faster-qwen3" if self._using_faster else self.settings.tts_engine
 
     @property
     def device_label(self) -> str:
@@ -215,53 +222,115 @@ class Qwen3TTSEngine(BaseTTSEngine):
 
         return device, dtype, attn_impl
 
+    def _load_faster_model_unlocked(
+        self,
+        source: str,
+        device: str,
+        dtype: Any,
+        attn_impl: str,
+    ) -> Any:
+        from faster_qwen3_tts import FasterQwen3TTS
+
+        faster_attn = attn_impl if attn_impl in {"sdpa", "flash_attention_2"} else "sdpa"
+        logger.info(
+            "Loading FasterQwen3TTS (CUDA Graphs) from '%s' on device=%s dtype=%s attn=%s max_seq_len=%d",
+            source,
+            device,
+            dtype,
+            faster_attn,
+            self.settings.tts_faster_max_seq_len,
+        )
+        return FasterQwen3TTS.from_pretrained(
+            source,
+            device=device,
+            dtype=dtype,
+            attn_implementation=faster_attn,
+            max_seq_len=self.settings.tts_faster_max_seq_len,
+        )
+
+    def _load_standard_model_unlocked(
+        self,
+        source: str,
+        device: str,
+        dtype: Any,
+        attn_impl: str,
+    ) -> Any:
+        try:
+            from qwen_tts import Qwen3TTSModel
+        except ImportError as exc:
+            raise RuntimeError(
+                "Package 'qwen-tts' is not installed. Install it via `pip install qwen-tts` "
+                "or set TTS_ENGINE=mock for UI/API testing without GPU weights."
+            ) from exc
+
+        logger.info(
+            "Loading Qwen3TTSModel from '%s' on device=%s dtype=%s attn=%s",
+            source,
+            device,
+            dtype,
+            attn_impl,
+        )
+
+        load_kwargs: dict[str, Any] = {
+            "device_map": device,
+            "dtype": dtype,
+        }
+        if attn_impl:
+            load_kwargs["attn_implementation"] = attn_impl
+
+        try:
+            return Qwen3TTSModel.from_pretrained(source, **load_kwargs)
+        except TypeError:
+            # Fallback if attn_implementation or dtype kwarg differs across versions
+            load_kwargs.pop("attn_implementation", None)
+            return Qwen3TTSModel.from_pretrained(source, **load_kwargs)
+
     def load_model(self, model_id: str, model_path: str | Path) -> None:
         with self._lock:
             self._unload_unlocked()
 
-            try:
-                from qwen_tts import Qwen3TTSModel
-            except ImportError as exc:
-                raise RuntimeError(
-                    "Package 'qwen-tts' is not installed. Install it via `pip install qwen-tts` "
-                    "or set TTS_ENGINE=mock for UI/API testing without GPU weights."
-                ) from exc
-
             device, dtype, attn_impl = self._resolve_device_and_dtype()
             source = str(model_path) if Path(model_path).exists() else model_id
-            logger.info(
-                "Loading Qwen3TTSModel from '%s' on device=%s dtype=%s attn=%s",
-                source,
-                device,
-                dtype,
-                attn_impl,
-            )
 
-            load_kwargs: dict[str, Any] = {
-                "device_map": device,
-                "dtype": dtype,
-            }
-            if attn_impl:
-                load_kwargs["attn_implementation"] = attn_impl
+            loaded_faster = False
+            if self.settings.tts_use_faster_engine and device.startswith("cuda"):
+                try:
+                    self._model = self._load_faster_model_unlocked(source, device, dtype, attn_impl)
+                    loaded_faster = True
+                except ImportError:
+                    logger.info(
+                        "Package 'faster-qwen3-tts' is not installed; falling back to standard qwen-tts engine."
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to initialize faster-qwen3-tts (%s); falling back to standard qwen-tts engine.",
+                        exc,
+                    )
+                    self._unload_unlocked()
 
-            try:
-                self._model = Qwen3TTSModel.from_pretrained(source, **load_kwargs)
-            except TypeError:
-                # Fallback if attn_implementation or dtype kwarg differs across versions
-                load_kwargs.pop("attn_implementation", None)
-                self._model = Qwen3TTSModel.from_pretrained(source, **load_kwargs)
+            if not loaded_faster:
+                self._model = self._load_standard_model_unlocked(source, device, dtype, attn_impl)
 
             self._device = device
+            self._dtype = dtype
+            self._attn_impl = attn_impl
+            self._using_faster = loaded_faster
             self._active_model_id = model_id
             self._active_model_path = Path(model_path)
             self._prompt_cache.clear()
-            logger.info("Successfully loaded Qwen3-TTS model '%s' on %s", model_id, device)
+            logger.info(
+                "Successfully loaded Qwen3-TTS model '%s' on %s (backend=%s)",
+                model_id,
+                device,
+                "faster-qwen3" if loaded_faster else "qwen3",
+            )
 
     def _unload_unlocked(self) -> None:
         self._prompt_cache.clear()
         if self._model is not None:
             del self._model
             self._model = None
+        self._using_faster = False
         self._active_model_id = None
         self._active_model_path = None
         gc.collect()
@@ -280,6 +349,15 @@ class Qwen3TTSEngine(BaseTTSEngine):
     def invalidate_voice_cache(self, voice_id: str) -> None:
         with self._lock:
             self._prompt_cache.pop(voice_id, None)
+            faster_cache = getattr(self._model, "_voice_prompt_cache", None)
+            if isinstance(faster_cache, dict):
+                stale_keys = [
+                    key
+                    for key in faster_cache
+                    if isinstance(key, tuple) and key and voice_id in str(key[0])
+                ]
+                for key in stale_keys:
+                    faster_cache.pop(key, None)
 
     def _get_or_create_prompt(self, voice: VoiceRecord) -> Any:
         cache_sig = f"{voice.updated_at.isoformat()}|{voice.ref_text}|{voice.clip_path}"
@@ -303,6 +381,41 @@ class Qwen3TTSEngine(BaseTTSEngine):
         self._prompt_cache[voice.id] = (cache_sig, prompt)
         return prompt
 
+    def _fallback_to_standard_unlocked(self) -> None:
+        model_id = self._active_model_id
+        model_path = self._active_model_path
+        device = self._device
+        dtype = self._dtype
+        attn_impl = self._attn_impl
+        if not model_id or not model_path:
+            raise EngineNotReadyError("Cannot fallback: active model metadata is missing.")
+
+        source = str(model_path) if Path(model_path).exists() else model_id
+        self._unload_unlocked()
+        if dtype is None:
+            device, dtype, attn_impl = self._resolve_device_and_dtype()
+        self._model = self._load_standard_model_unlocked(source, device, dtype, attn_impl)
+        self._device = device
+        self._dtype = dtype
+        self._attn_impl = attn_impl
+        self._using_faster = False
+        self._active_model_id = model_id
+        self._active_model_path = Path(model_path)
+
+    def _synthesize_standard_unlocked(
+        self,
+        *,
+        text: str,
+        voice: VoiceRecord,
+        lang_arg: str,
+    ) -> tuple[Any, int]:
+        prompt = self._get_or_create_prompt(voice)
+        return self._model.generate_voice_clone(
+            text=text,
+            language=lang_arg,
+            voice_clone_prompt=prompt,
+        )
+
     def synthesize(
         self,
         *,
@@ -318,14 +431,38 @@ class Qwen3TTSEngine(BaseTTSEngine):
                 )
 
             t0 = time.perf_counter()
-            prompt = self._get_or_create_prompt(voice)
-
             lang_arg = language if language and language.strip() else "Auto"
-            wavs, sr = self._model.generate_voice_clone(
-                text=text,
-                language=lang_arg,
-                voice_clone_prompt=prompt,
-            )
+
+            if self._using_faster:
+                ref_text = voice.ref_text.strip()
+                xvec_only = not bool(ref_text)
+                try:
+                    wavs, sr = self._model.generate_voice_clone(
+                        text=text,
+                        language=lang_arg,
+                        ref_audio=str(voice.clip_path),
+                        ref_text=ref_text,
+                        xvec_only=xvec_only,
+                    )
+                except (ValueError, NotImplementedError):
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "faster-qwen3-tts synthesis failed (%s); falling back to standard qwen-tts engine and retrying.",
+                        exc,
+                    )
+                    self._fallback_to_standard_unlocked()
+                    wavs, sr = self._synthesize_standard_unlocked(
+                        text=text,
+                        voice=voice,
+                        lang_arg=lang_arg,
+                    )
+            else:
+                wavs, sr = self._synthesize_standard_unlocked(
+                    text=text,
+                    voice=voice,
+                    lang_arg=lang_arg,
+                )
 
             audio = np.asarray(wavs[0], dtype=np.float32)
             if audio.ndim > 1:
@@ -335,12 +472,21 @@ class Qwen3TTSEngine(BaseTTSEngine):
                 audio = apply_speed(audio, int(sr), speed)
 
             elapsed = time.perf_counter() - t0
-            return SynthesisResult(
+            result = SynthesisResult(
                 audio=audio,
                 sample_rate=int(sr),
                 generation_seconds=round(elapsed, 4),
                 audio_duration=round(len(audio) / int(sr), 3),
             )
+            logger.info(
+                "Synthesized voice=%s backend=%s audio=%.2fs gen=%.2fs rtf=%.2fx",
+                voice.id,
+                self.engine_name,
+                result.audio_duration,
+                result.generation_seconds,
+                result.rtf,
+            )
+            return result
 
 
 def create_tts_engine(settings: Settings) -> BaseTTSEngine:

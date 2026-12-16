@@ -75,6 +75,8 @@ class Settings(BaseSettings):
     tts_attn_implementation: Literal["auto", "sdpa", "eager", "flash_attention_2"] = Field(
         default="auto", alias="TTS_ATTN_IMPLEMENTATION"
     )
+    tts_use_faster_engine: bool = Field(default=True, alias="TTS_USE_FASTER_ENGINE")
+    tts_faster_max_seq_len: int = Field(default=2048, ge=256, le=8192, alias="TTS_FASTER_MAX_SEQ_LEN")
     tts_auto_download: bool = Field(default=False, alias="TTS_AUTO_DOWNLOAD")
     tts_auto_load: bool = Field(default=False, alias="TTS_AUTO_LOAD")
 

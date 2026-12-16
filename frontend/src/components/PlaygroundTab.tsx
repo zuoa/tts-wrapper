@@ -58,10 +58,23 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const [format, setFormat] = useState<AudioFormat>('wav')
   const [speed, setSpeed] = useState(1.0)
   const [synthesizing, setSynthesizing] = useState(false)
+  const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [history, setHistory] = useState<SynthesisHistoryItem[]>([])
   const [activeAudio, setActiveAudio] = useState<SynthesisHistoryItem | null>(null)
   const [previewingVoice, setPreviewingVoice] = useState(false)
+
+  useEffect(() => {
+    if (!synthesizing) {
+      setElapsedSeconds(0)
+      return
+    }
+    const startedAt = Date.now()
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [synthesizing])
 
   useEffect(() => {
     if (!selectedVoiceId && voices.length > 0) {
@@ -336,7 +349,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
             {synthesizing ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" />
-                正在合成语音...
+                正在合成语音... ({elapsedSeconds}s)
               </>
             ) : (
               <>
@@ -345,6 +358,11 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               </>
             )}
           </button>
+          {synthesizing && (
+            <p className="text-center text-xs text-slate-400">
+              正在推理中（首次运行会预热推理图，耗时略长）；切换顶部页面不会中断当前合成。
+            </p>
+          )}
         </form>
 
         {/* Right: Audio Output & History */}

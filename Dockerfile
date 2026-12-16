@@ -37,6 +37,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TTS_DEVICE=auto \
     TTS_DTYPE=auto \
     TTS_ATTN_IMPLEMENTATION=auto \
+    TTS_USE_FASTER_ENGINE=true \
     PYTHONPATH=/app/backend
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
