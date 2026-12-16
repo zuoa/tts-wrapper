@@ -53,6 +53,16 @@ class OpenAISpeechRequest(BaseModel):
         default="Auto",
         description="Target language (Auto, Chinese, English, Japanese, Korean, etc.).",
     )
+    instructions: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Optional natural language speaking style / emotion instruction (OpenAI-compatible; supported by CosyVoice 2/3).",
+    )
+    instruct: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Alias for instructions.",
+    )
 
 
 class SynthesizeRequest(BaseModel):
@@ -64,6 +74,7 @@ class SynthesizeRequest(BaseModel):
     response_format: AudioFormat = Field(default="wav")
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
     model: str | None = Field(default=None)
+    instruct: str | None = Field(default=None, max_length=500)
 
 
 # ---------- Voices ----------
@@ -109,6 +120,7 @@ class ModelInfo(BaseModel):
     name: str
     size: str = ""
     description: str = ""
+    engine: str = "qwen3"
     recommended: bool = False
     downloaded: bool = False
     loaded: bool = False
@@ -186,6 +198,9 @@ class SystemInfoResponse(BaseModel):
     auth_enabled: bool
     ffmpeg_available: bool
     supported_languages: list[str]
+    supports_instruct: bool = False
+    supported_inline_tags: list[str] = Field(default_factory=list)
+    supported_engines: list[str] = Field(default_factory=list)
     min_audio_seconds: float
     max_audio_seconds: float
     target_clip_seconds: float

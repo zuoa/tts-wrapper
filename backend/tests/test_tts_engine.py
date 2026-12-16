@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from app.config import Settings
-from app.services.tts_engine import Qwen3TTSEngine
+from app.services.model_manager import ModelManager
+from app.services.tts_engine import AutoTTSEngine, CosyVoiceEngine, Qwen3TTSEngine
 from app.services.voice_store import VoiceRecord
 
 
@@ -189,3 +190,138 @@ def test_runtime_fallback_when_faster_capture_fails(monkeypatch, tmp_path: Path)
     assert engine.engine_name == "qwen3"
     assert len(std_calls["load"]) == 1
     assert len(std_calls["synth"]) == 1
+
+
+def _install_fake_cosyvoice(monkeypatch):
+    calls: dict[str, list] = {
+        "load": [],
+        "add_spk": [],
+        "zero_shot": [],
+        "cross_lingual": [],
+        "instruct2": [],
+    }
+
+    class FakeFrontend:
+        def __init__(self):
+            self.spk2info = {}
+
+    class FakeCosyVoiceModel:
+        def __init__(self, **kwargs):
+            calls["load"].append(kwargs)
+            self.sample_rate = 24000
+            self.frontend = FakeFrontend()
+
+        def add_zero_shot_spk(self, prompt_text, prompt_wav, spk_id):
+            calls["add_spk"].append((prompt_text, prompt_wav, spk_id))
+            self.frontend.spk2info[spk_id] = {"prompt_text": prompt_text}
+            return True
+
+        def inference_zero_shot(self, tts_text, prompt_text, prompt_wav, zero_shot_spk_id="", stream=False, speed=1.0):
+            calls["zero_shot"].append((tts_text, prompt_text, prompt_wav, zero_shot_spk_id, speed))
+            yield {"tts_speech": np.ones((1, 2400), dtype=np.float32) * 0.2}
+
+        def inference_cross_lingual(self, tts_text, prompt_wav, stream=False, speed=1.0):
+            calls["cross_lingual"].append((tts_text, prompt_wav, speed))
+            yield {"tts_speech": np.ones((1, 4800), dtype=np.float32) * 0.2}
+
+        def inference_instruct2(self, tts_text, instruct_text, prompt_wav, stream=False, speed=1.0):
+            calls["instruct2"].append((tts_text, instruct_text, prompt_wav, speed))
+            yield {"tts_speech": np.ones((1, 7200), dtype=np.float32) * 0.2}
+
+    cosy_pkg = types.ModuleType("cosyvoice")
+    cli_pkg = types.ModuleType("cosyvoice.cli")
+    mod = types.ModuleType("cosyvoice.cli.cosyvoice")
+    mod.AutoModel = lambda **kwargs: FakeCosyVoiceModel(**kwargs)
+
+    monkeypatch.setitem(sys.modules, "cosyvoice", cosy_pkg)
+    monkeypatch.setitem(sys.modules, "cosyvoice.cli", cli_pkg)
+    monkeypatch.setitem(sys.modules, "cosyvoice.cli.cosyvoice", mod)
+    return calls
+
+
+def test_cosyvoice3_modes_tags_instruct_and_spk_cache(monkeypatch, tmp_path: Path):
+    _install_fake_torch(monkeypatch, cuda_available=True)
+    cv_calls = _install_fake_cosyvoice(monkeypatch)
+
+    model_dir = tmp_path / "models" / "FunAudioLLM--Fun-CosyVoice3-0.5B-2512"
+    model_dir.mkdir(parents=True)
+    (model_dir / "cosyvoice3.yaml").write_text("sample_rate: 24000\n", encoding="utf-8")
+
+    settings = Settings(
+        TTS_DATA_DIR=tmp_path / "data",
+        TTS_ENGINE="cosyvoice",
+        TTS_DEFAULT_MODEL="FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+    )
+    engine = CosyVoiceEngine(settings)
+    engine.load_model("FunAudioLLM/Fun-CosyVoice3-0.5B-2512", model_dir)
+    assert engine.engine_name == "cosyvoice3"
+    assert engine.supports_instruct is True
+    assert "[laughter]" in engine.supported_inline_tags
+
+    voice = _make_voice(tmp_path, voice_id="voice_cv3", ref_text="你好，这是参考音频。")
+
+    # 1. Normal zero-shot with ref_text -> caches speaker and prepends CosyVoice3 system prompt
+    r1 = engine.synthesize(text="今天天气真好。", voice=voice, language="Chinese")
+    assert r1.audio_duration == 0.1
+    assert len(cv_calls["add_spk"]) == 1
+    assert cv_calls["add_spk"][0][0].startswith("You are a helpful assistant.<|endofprompt|>")
+    assert cv_calls["zero_shot"][0][3] == "voice_cv3"
+
+    # 2. Inline control tag -> routes to inference_cross_lingual with CosyVoice3 prefix
+    r2 = engine.synthesize(text="这也太好笑了[laughter]真的吗！", voice=voice, language="Chinese")
+    assert r2.audio_duration == 0.2
+    assert len(cv_calls["cross_lingual"]) == 1
+    assert cv_calls["cross_lingual"][0][0].startswith("You are a helpful assistant.<|endofprompt|>")
+    assert "[laughter]" in cv_calls["cross_lingual"][0][0]
+
+    # 3. Natural language instruct -> routes to inference_instruct2
+    r3 = engine.synthesize(
+        text="欢迎收听今天的节目。",
+        voice=voice,
+        language="Chinese",
+        instruct="用开心的语气说",
+    )
+    assert r3.audio_duration == 0.3
+    assert len(cv_calls["instruct2"]) == 1
+    assert cv_calls["instruct2"][0][1] == "You are a helpful assistant. 用开心的语气说<|endofprompt|>"
+
+    # 4. Cache invalidation clears frontend.spk2info
+    assert "voice_cv3" in engine._model.frontend.spk2info
+    engine.invalidate_voice_cache("voice_cv3")
+    assert "voice_cv3" not in engine._model.frontend.spk2info
+
+
+def test_auto_engine_switches_between_qwen3_and_cosyvoice(monkeypatch, tmp_path: Path):
+    _install_fake_torch(monkeypatch, cuda_available=False)
+    std_calls = _install_fake_standard_qwen(monkeypatch)
+    cv_calls = _install_fake_cosyvoice(monkeypatch)
+
+    qwen_dir = tmp_path / "models" / "Qwen--Qwen3-TTS-12Hz-0.6B-Base"
+    qwen_dir.mkdir(parents=True)
+    (qwen_dir / "config.json").write_text("{}", encoding="utf-8")
+
+    cv_dir = tmp_path / "models" / "FunAudioLLM--CosyVoice2-0.5B"
+    cv_dir.mkdir(parents=True)
+    (cv_dir / "cosyvoice2.yaml").write_text("sample_rate: 24000\n", encoding="utf-8")
+
+    settings = Settings(TTS_DATA_DIR=tmp_path / "data", TTS_ENGINE="auto")
+    engine = AutoTTSEngine(settings)
+    manager = ModelManager(settings, engine)
+    model_ids = {m.id for m in manager.list_models()}
+    assert "Qwen/Qwen3-TTS-12Hz-0.6B-Base" in model_ids
+    assert "FunAudioLLM/Fun-CosyVoice3-0.5B-2512" in model_ids
+
+    voice = _make_voice(tmp_path, ref_text="参考文本")
+
+    engine.load_model("Qwen/Qwen3-TTS-12Hz-0.6B-Base", qwen_dir)
+    assert engine.engine_name == "qwen3"
+    assert engine.supports_instruct is False
+    engine.synthesize(text="你好", voice=voice)
+    assert len(std_calls["synth"]) == 1
+
+    engine.load_model("FunAudioLLM/CosyVoice2-0.5B", cv_dir)
+    assert engine.engine_name == "cosyvoice2"
+    assert engine.supports_instruct is True
+    engine.synthesize(text="哈哈[laughter]", voice=voice, instruct="开心地说")
+    assert len(cv_calls["instruct2"]) == 1
+    assert cv_calls["instruct2"][0][1] == "开心地说<|endofprompt|>"

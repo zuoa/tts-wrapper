@@ -26,16 +26,45 @@ PRESET_MODELS: list[dict[str, str]] = [
         "repo_id": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
         "name": "Qwen3-TTS 0.6B Base (推荐 / Jetson Orin 友好)",
         "size": "~1.8 GB",
-        "description": "千问 3 TTS 0.6B 语音克隆基础模型，低显存高保真，适合 Jetson Orin Nano / NX / AGX 部署。",
+        "description": "千问 3 TTS 0.6B 语音克隆基础模型，配合 faster-qwen3 CUDA Graphs 低显存高速推理。",
         "recommended": "true",
+        "engine": "qwen3",
     },
     {
         "repo_id": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
         "name": "Qwen3-TTS 1.7B Base (高保真 / 大内存设备)",
         "size": "~4.2 GB",
-        "description": "千问 3 TTS 1.7B 语音克隆基础模型，更高韵律与音色相似度，建议 Orin NX 16GB / AGX Orin 使用。",
+        "description": "千问 3 TTS 1.7B 语音克隆基础模型，更高韵律与音色相似度，建议 AGX Orin / 大显存 GPU 使用。",
         "recommended": "false",
+        "engine": "qwen3",
     },
+    {
+        "repo_id": "FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+        "name": "CosyVoice 3 0.5B (推荐 / 支持笑声标签与情绪指令)",
+        "size": "~2.1 GB",
+        "description": "阿里通义最新 0.5B 语音克隆模型，原生支持 [laughter]/[breath]/[sigh] 内联标签与自然语言情绪指令。",
+        "recommended": "true",
+        "engine": "cosyvoice",
+    },
+    {
+        "repo_id": "FunAudioLLM/CosyVoice2-0.5B",
+        "name": "CosyVoice 2 0.5B (经典稳定 / 支持笑声与指令)",
+        "size": "~2.0 GB",
+        "description": "阿里通义 CosyVoice2 0.5B 模型，支持零样本声音克隆、方言/情绪指令及内联副语言控制标签。",
+        "recommended": "false",
+        "engine": "cosyvoice",
+    },
+]
+
+COSYVOICE_INLINE_TAGS: list[str] = [
+    "[laughter]",
+    "[breath]",
+    "[sigh]",
+    "[cough]",
+    "[quick_breath]",
+    "[lipsmack]",
+    "<laughter>...</laughter>",
+    "<strong>...</strong>",
 ]
 
 HF_MIRRORS: dict[str, str] = {
@@ -67,7 +96,9 @@ class Settings(BaseSettings):
         default="Qwen/Qwen3-TTS-12Hz-0.6B-Base",
         alias="TTS_DEFAULT_MODEL",
     )
-    tts_engine: Literal["qwen3", "mock"] = Field(default="qwen3", alias="TTS_ENGINE")
+    tts_engine: Literal["auto", "qwen3", "cosyvoice", "mock"] = Field(
+        default="qwen3", alias="TTS_ENGINE"
+    )
     tts_device: str = Field(default="auto", alias="TTS_DEVICE")
     tts_dtype: Literal["auto", "bfloat16", "float16", "float32"] = Field(
         default="auto", alias="TTS_DTYPE"
@@ -77,6 +108,11 @@ class Settings(BaseSettings):
     )
     tts_use_faster_engine: bool = Field(default=True, alias="TTS_USE_FASTER_ENGINE")
     tts_faster_max_seq_len: int = Field(default=2048, ge=256, le=8192, alias="TTS_FASTER_MAX_SEQ_LEN")
+    # CosyVoice 2 / 3 engine options
+    tts_cosyvoice_repo_dir: Path | None = Field(default=None, alias="TTS_COSYVOICE_REPO_DIR")
+    tts_cosyvoice_fp16: bool = Field(default=True, alias="TTS_COSYVOICE_FP16")
+    tts_cosyvoice_load_trt: bool = Field(default=False, alias="TTS_COSYVOICE_LOAD_TRT")
+    tts_cosyvoice_load_vllm: bool = Field(default=False, alias="TTS_COSYVOICE_LOAD_VLLM")
     tts_auto_download: bool = Field(default=False, alias="TTS_AUTO_DOWNLOAD")
     tts_auto_load: bool = Field(default=False, alias="TTS_AUTO_LOAD")
 

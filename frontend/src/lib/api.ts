@@ -166,18 +166,23 @@ export async function synthesizeSpeech(payload: {
   response_format: AudioFormat
   speed: number
   model?: string
+  instructions?: string
 }): Promise<SynthesizeOutput> {
+  const body: Record<string, unknown> = {
+    model: payload.model || 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
+    input: payload.input,
+    voice: payload.voice,
+    response_format: payload.response_format,
+    speed: payload.speed,
+    language: payload.language,
+  }
+  if (payload.instructions && payload.instructions.trim()) {
+    body.instructions = payload.instructions.trim()
+  }
   const resp = await fetch('/v1/audio/speech', {
     method: 'POST',
     headers: buildHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      model: payload.model || 'Qwen/Qwen3-TTS-12Hz-0.6B-Base',
-      input: payload.input,
-      voice: payload.voice,
-      response_format: payload.response_format,
-      speed: payload.speed,
-      language: payload.language,
-    }),
+    body: JSON.stringify(body),
   })
   if (!resp.ok) {
     await handleJsonResponse(resp)

@@ -1,0 +1,82 @@
+# ==============================================================================
+# Production Dockerfile for CosyVoice 2 / 3 on NVIDIA Jetson Orin (JetPack 6.x)
+# ==============================================================================
+# Build on Jetson Orin:
+#   docker build -f Dockerfile.cosyvoice.jetson -t tts-wrapper:cosyvoice-jetson .
+
+ARG BASE_IMAGE=dustynv/l4t-pytorch:r36.4.0
+
+# ---------- Stage 1: Build React Frontend ----------
+FROM node:22-slim AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm install
+COPY frontend/ ./
+RUN npm run build
+
+# ---------- Stage 2: Jetson Orin L4T + CosyVoice Runtime ----------
+FROM ${BASE_IMAGE} AS runtime
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG JETSON_PIP_INDEX=https://pypi.jetson-ai-lab.io/jp6/cu126
+ARG COSYVOICE_REPO=https://github.com/FunAudioLLM/CosyVoice.git
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_ENDPOINT=https://hf-mirror.com \
+    TTS_DATA_DIR=/data \
+    TTS_STATIC_DIR=/app/static \
+    TTS_ENGINE=cosyvoice \
+    TTS_DEFAULT_MODEL=FunAudioLLM/Fun-CosyVoice3-0.5B-2512 \
+    TTS_COSYVOICE_REPO_DIR=/opt/CosyVoice \
+    TTS_COSYVOICE_FP16=true \
+    TTS_DEVICE=auto \
+    PYTHONPATH=/app/backend:/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ffmpeg \
+    libsndfile1 \
+    sox \
+    libsox-fmt-all \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Clone official FunAudioLLM/CosyVoice with Matcha-TTS submodule
+RUN git clone --depth 1 --recursive "${COSYVOICE_REPO}" /opt/CosyVoice
+
+WORKDIR /app
+
+# Pin pre-installed L4T CUDA PyTorch / TorchAudio so pip never overwrites them with CPU wheels
+COPY requirements-cosyvoice-jetson.txt ./
+RUN python3 -c "import importlib.metadata as m; \
+    lines = []; \
+    [lines.append(f'{p}=={m.version(p)}') for p in ['torch', 'torchaudio', 'torchvision'] if any(d.metadata.get('Name', '').lower() == p for d in m.distributions())]; \
+    open('/tmp/l4t-constraints.txt', 'w').write('\n'.join(lines) + '\n'); \
+    print('Pinned L4T packages:\n' + '\n'.join(lines))"
+
+RUN pip3 install --upgrade pip && \
+    pip3 install \
+      -i "${PIP_INDEX_URL}" \
+      --extra-index-url "${JETSON_PIP_INDEX}" \
+      -c /tmp/l4t-constraints.txt \
+      -r requirements-cosyvoice-jetson.txt && \
+    (pip3 install -i "${PIP_INDEX_URL}" -c /tmp/l4t-constraints.txt wetext || true) && \
+    rm -f /tmp/l4t-constraints.txt
+
+COPY backend/ /app/backend/
+COPY scripts/ /app/scripts/
+COPY --from=frontend-builder /frontend/dist /app/static
+
+RUN mkdir -p /data/models /data/voices
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://localhost:8000/healthz || exit 1
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

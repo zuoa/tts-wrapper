@@ -23,6 +23,8 @@ on:
           - all
           - jetson
           - cuda
+          - cosyvoice-jetson
+          - cosyvoice-cuda
       jetson_base_image:
         description: "Jetson L4T PyTorch base image"
         required: false
@@ -180,3 +182,114 @@ jobs:
             PIP_INDEX_URL=https://pypi.org/simple
           cache-from: type=gha,scope=cuda
           cache-to: type=gha,scope=cuda,mode=max
+
+  build-cosyvoice-jetson:
+    name: Build & Push CosyVoice Jetson Orin Image (ARM64)
+    needs: test
+    if: |
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'cosyvoice-jetson')
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Free up disk space for L4T PyTorch image
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android || true
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (CosyVoice Jetson)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=cosyvoice-jetson-latest,enable={{is_default_branch}}
+            type=semver,pattern=cosyvoice-jetson-v{{version}}
+            type=sha,prefix=cosyvoice-jetson-sha-
+
+      - name: Build and push CosyVoice Jetson Orin image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.cosyvoice.jetson
+          platforms: linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            BASE_IMAGE=${{ inputs.jetson_base_image || 'dustynv/l4t-pytorch:r36.4.0' }}
+            PIP_INDEX_URL=https://pypi.org/simple
+          cache-from: type=gha,scope=cosyvoice-jetson
+          cache-to: type=gha,scope=cosyvoice-jetson,mode=max
+
+  build-cosyvoice-cuda:
+    name: Build & Push CosyVoice x86_64 CUDA Image (AMD64)
+    needs: test
+    if: |
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'cosyvoice-cuda')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Free up disk space for CUDA PyTorch image
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          docker system prune -af || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (CosyVoice CUDA)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=cosyvoice-cuda-latest,enable={{is_default_branch}}
+            type=semver,pattern=cosyvoice-cuda-v{{version}}
+            type=sha,prefix=cosyvoice-cuda-sha-
+
+      - name: Build and push CosyVoice x86_64 CUDA image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.cosyvoice.cuda
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            PIP_INDEX_URL=https://pypi.org/simple
+          cache-from: type=gha,scope=cosyvoice-cuda
+          cache-to: type=gha,scope=cosyvoice-cuda,mode=max

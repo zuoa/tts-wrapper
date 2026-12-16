@@ -1,0 +1,34 @@
+# Core web server & audio processing dependencies
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-multipart>=0.0.12
+huggingface-hub>=0.26.0
+hf-transfer>=0.1.8
+numpy>=1.26.0,<2.0.0
+soundfile>=0.12.1
+scipy>=1.11.0
+httpx>=0.27.0
+
+# CosyVoice 2 / 3 minimal inference stack (Jetson ARM64 / CUDA safe; excludes x86-only deepspeed/tensorrt)
+conformer>=0.3.2
+diffusers>=0.29.0
+einops>=0.7.0
+gdown>=5.1.0
+hydra-core>=1.3.2
+HyperPyYAML>=1.2.3
+inflect>=7.3.1
+librosa>=0.10.2
+lightning>=2.2.4
+matplotlib>=3.7.5
+modelscope>=1.20.0
+omegaconf>=2.3.0
+onnx>=1.16.0
+onnxruntime>=1.18.0
+openai-whisper>=20231117
+protobuf>=4.25,<5
+rich>=13.7.1
+tqdm>=4.66.0
+transformers>=4.51.3,<5
+x-transformers>=2.11.24

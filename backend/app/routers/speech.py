@@ -20,6 +20,7 @@ async def _run_synthesis(
     response_format: str,
     speed: float,
     requested_model: str | None = None,
+    instruct: str | None = None,
 ) -> Response:
     voice_store = request.app.state.voice_store
     engine = request.app.state.engine
@@ -57,6 +58,7 @@ async def _run_synthesis(
                 voice=voice,
                 language=effective_lang,
                 speed=speed,
+                instruct=instruct,
             )
         )
         audio_bytes, media_type = await anyio.to_thread.run_sync(
@@ -122,6 +124,7 @@ async def openai_audio_speech(body: OpenAISpeechRequest, request: Request) -> Re
 
     Pass any created `voice_id` or `voice.name` as `voice`.
     """
+    effective_instruct = body.instructions if body.instructions is not None else body.instruct
     return await _run_synthesis(
         request,
         text=body.input,
@@ -130,16 +133,17 @@ async def openai_audio_speech(body: OpenAISpeechRequest, request: Request) -> Re
         response_format=body.response_format,
         speed=body.speed,
         requested_model=body.model,
+        instruct=effective_instruct,
     )
 
 
 @router.post(
     "/v1/tts/synthesize",
-    summary="Native Qwen3-TTS synthesis endpoint",
+    summary="Native Qwen3-TTS / CosyVoice synthesis endpoint",
     responses={200: {"content": {"audio/wav": {}, "audio/mpeg": {}, "audio/flac": {}}}},
 )
 async def synthesize_speech(body: SynthesizeRequest, request: Request) -> Response:
-    """Native synthesis endpoint with explicit voice_id and language options."""
+    """Native synthesis endpoint with explicit voice_id, language, and optional instruct options."""
     return await _run_synthesis(
         request,
         text=body.text,
@@ -148,4 +152,5 @@ async def synthesize_speech(body: SynthesizeRequest, request: Request) -> Respon
         response_format=body.response_format,
         speed=body.speed,
         requested_model=body.model,
+        instruct=body.instruct,
     )

@@ -39,12 +39,28 @@ def _dir_size_mb(path: Path) -> float:
 def _is_valid_model_dir(path: Path) -> bool:
     if not path.exists() or not path.is_dir():
         return False
-    # Check for standard Hugging Face model artifacts or mock marker
+    # Check for Hugging Face, CosyVoice (cosyvoice*.yaml), or mock marker artifacts
     return (
         (path / "config.json").exists()
+        or (path / "cosyvoice3.yaml").exists()
+        or (path / "cosyvoice2.yaml").exists()
+        or (path / "cosyvoice.yaml").exists()
         or (path / ".downloaded").exists()
         or any(path.glob("*.safetensors"))
     )
+
+
+def infer_model_engine(repo_id: str, local_dir: Path | None = None) -> str:
+    if local_dir is not None and local_dir.exists():
+        if (
+            (local_dir / "cosyvoice3.yaml").exists()
+            or (local_dir / "cosyvoice2.yaml").exists()
+            or (local_dir / "cosyvoice.yaml").exists()
+        ):
+            return "cosyvoice"
+    if "cosyvoice" in repo_id.lower():
+        return "cosyvoice"
+    return "qwen3"
 
 
 class ModelManager:
@@ -78,9 +94,13 @@ class ModelManager:
     def list_models(self) -> list[ModelInfo]:
         seen: dict[str, ModelInfo] = {}
         active = self.engine.active_model_id
+        supported_engines = set(self.engine.supported_engine_types)
 
-        # 1. Include built-in presets (Qwen3-TTS 0.6B default, 1.7B optional)
+        # 1. Include built-in presets compatible with the active engine
         for preset in PRESET_MODELS:
+            preset_engine = preset.get("engine", "qwen3")
+            if supported_engines and preset_engine not in supported_engines:
+                continue
             repo_id = preset["repo_id"]
             local_dir = self.get_local_model_path(repo_id)
             downloaded = _is_valid_model_dir(local_dir)
@@ -89,6 +109,7 @@ class ModelManager:
                 name=preset["name"],
                 size=preset["size"],
                 description=preset["description"],
+                engine=preset_engine,
                 recommended=preset["recommended"] == "true",
                 downloaded=downloaded,
                 loaded=(active == repo_id),
@@ -104,12 +125,16 @@ class ModelManager:
                 if not _is_valid_model_dir(entry):
                     continue
                 repo_id = dirname_to_repo_id(entry.name)
+                inferred_engine = infer_model_engine(repo_id, entry)
+                if supported_engines and inferred_engine not in supported_engines:
+                    continue
                 if repo_id not in seen:
                     seen[repo_id] = ModelInfo(
                         id=repo_id,
                         name=repo_id,
                         size="",
                         description="本地已下载的自定义模型",
+                        engine=inferred_engine,
                         recommended=False,
                         downloaded=True,
                         loaded=(active == repo_id),
@@ -117,20 +142,22 @@ class ModelManager:
                         disk_size_mb=_dir_size_mb(entry),
                     )
 
-        # Ensure configured default model is always listed
+        # Ensure configured default model is always listed when compatible
         default_id = self.settings.tts_default_model
-        if default_id not in seen:
-            local_dir = self.get_local_model_path(default_id)
-            downloaded = _is_valid_model_dir(local_dir)
+        default_local = self.get_local_model_path(default_id)
+        default_engine = infer_model_engine(default_id, default_local)
+        if default_id not in seen and (not supported_engines or default_engine in supported_engines):
+            downloaded = _is_valid_model_dir(default_local)
             seen[default_id] = ModelInfo(
                 id=default_id,
                 name=default_id,
                 description="默认配置的 TTS 模型",
+                engine=default_engine,
                 recommended=True,
                 downloaded=downloaded,
                 loaded=(active == default_id),
-                local_path=str(local_dir) if downloaded else None,
-                disk_size_mb=_dir_size_mb(local_dir) if downloaded else None,
+                local_path=str(default_local) if downloaded else None,
+                disk_size_mb=_dir_size_mb(default_local) if downloaded else None,
             )
 
         return list(seen.values())

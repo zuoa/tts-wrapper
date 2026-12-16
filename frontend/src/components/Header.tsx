@@ -112,7 +112,7 @@ export const Header: React.FC<HeaderProps> = ({
                 </span>
                 <span className="flex items-center gap-1 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
                   <Cpu className="h-3 w-3" />
-                  {systemInfo.device}
+                  {systemInfo.engine} · {systemInfo.device}
                 </span>
               </div>
             )}

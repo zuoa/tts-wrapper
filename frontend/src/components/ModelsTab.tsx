@@ -241,6 +241,11 @@ export const ModelsTab: React.FC<ModelsTabProps> = ({ modelsData, onModelsChange
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-semibold text-white">{m.name}</h3>
+                {m.engine && (
+                  <span className="rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-medium text-cyan-300 ring-1 ring-slate-700">
+                    {m.engine}
+                  </span>
+                )}
                 {m.recommended && (
                   <span className="rounded-full bg-indigo-500/20 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
                     默认推荐

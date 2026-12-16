@@ -1,0 +1,36 @@
+# ==============================================================================
+# Docker Compose for CosyVoice 2 / 3 on NVIDIA Jetson Orin (JetPack 6.x, ARM64)
+# Supports inline emotion/paralinguistic tags ([laughter], [breath], [sigh]) & instruct2
+# Shares ./data with Qwen3-TTS so uploaded voices can be reused seamlessly
+# ==============================================================================
+services:
+  cosyvoice-tts:
+    image: ${TTS_COSYVOICE_IMAGE:-ghcr.io/zuoa/tts-wrapper:cosyvoice-jetson-latest}
+    container_name: cosyvoice-tts
+    restart: unless-stopped
+    runtime: nvidia
+    ipc: host
+    ports:
+      - "${COSYVOICE_PORT:-8001}:8000"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
+      - HF_TOKEN=${HF_TOKEN:-}
+      - TTS_ENGINE=cosyvoice
+      - TTS_DEFAULT_MODEL=${COSYVOICE_DEFAULT_MODEL:-FunAudioLLM/Fun-CosyVoice3-0.5B-2512}
+      - TTS_COSYVOICE_REPO_DIR=/opt/CosyVoice
+      - TTS_COSYVOICE_FP16=${TTS_COSYVOICE_FP16:-true}
+      - TTS_COSYVOICE_LOAD_TRT=${TTS_COSYVOICE_LOAD_TRT:-false}
+      - TTS_AUTO_DOWNLOAD=${TTS_AUTO_DOWNLOAD:-false}
+      - TTS_AUTO_LOAD=${TTS_AUTO_LOAD:-true}
+      - TTS_API_KEYS=${TTS_API_KEYS:-}
+      - TTS_MIN_AUDIO_SECONDS=${TTS_MIN_AUDIO_SECONDS:-3.0}
+      - TTS_MAX_AUDIO_SECONDS=${TTS_MAX_AUDIO_SECONDS:-65.0}
+      - TTS_TARGET_CLIP_SECONDS=${TTS_TARGET_CLIP_SECONDS:-12.0}
+      - TTS_ASR_BACKEND=${TTS_ASR_BACKEND:-none}
+    volumes:
+      - ./data:/data
+    ulimits:
+      memlock: -1
+      stack: 67108864

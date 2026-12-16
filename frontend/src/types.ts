@@ -14,6 +14,9 @@ export interface SystemInfo {
   auth_enabled: boolean
   ffmpeg_available: boolean
   supported_languages: string[]
+  supports_instruct?: boolean
+  supported_inline_tags?: string[]
+  supported_engines?: string[]
   min_audio_seconds: number
   max_audio_seconds: number
   target_clip_seconds: number
@@ -50,6 +53,7 @@ export interface ModelInfo {
   name: string
   size: string
   description: string
+  engine?: string
   recommended: boolean
   downloaded: boolean
   loaded: boolean

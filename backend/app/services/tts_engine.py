@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import inspect
 import logging
+import re
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -11,11 +14,17 @@ from typing import Any
 
 import numpy as np
 
-from app.config import Settings
+from app.config import COSYVOICE_INLINE_TAGS, Settings
 from app.services.audio_processor import TARGET_SAMPLE_RATE, apply_speed
 from app.services.voice_store import VoiceRecord
 
 logger = logging.getLogger(__name__)
+
+_COSYVOICE_TAG_PATTERN = re.compile(
+    r"(\[(?:laughter|breath|quick_breath|sigh|cough|clucking|accent|noise|hissing|vocalized-noise|lipsmack|mn)\]"
+    r"|</?laughter>|</?strong>)",
+    re.IGNORECASE,
+)
 
 
 class EngineNotReadyError(RuntimeError):
@@ -76,6 +85,18 @@ class BaseTTSEngine:
     def device_label(self) -> str:
         return "cpu"
 
+    @property
+    def supports_instruct(self) -> bool:
+        return False
+
+    @property
+    def supported_inline_tags(self) -> tuple[str, ...]:
+        return ()
+
+    @property
+    def supported_engine_types(self) -> tuple[str, ...]:
+        return ("qwen3",)
+
     def load_model(self, model_id: str, model_path: str | Path) -> None:
         raise NotImplementedError
 
@@ -92,6 +113,7 @@ class BaseTTSEngine:
         voice: VoiceRecord,
         language: str = "Auto",
         speed: float = 1.0,
+        instruct: str | None = None,
     ) -> SynthesisResult:
         raise NotImplementedError
 
@@ -102,6 +124,18 @@ class MockTTSEngine(BaseTTSEngine):
     @property
     def device_label(self) -> str:
         return "mock-cpu"
+
+    @property
+    def supports_instruct(self) -> bool:
+        return True
+
+    @property
+    def supported_inline_tags(self) -> tuple[str, ...]:
+        return tuple(COSYVOICE_INLINE_TAGS)
+
+    @property
+    def supported_engine_types(self) -> tuple[str, ...]:
+        return ("qwen3", "cosyvoice")
 
     def load_model(self, model_id: str, model_path: str | Path) -> None:
         with self._lock:
@@ -121,6 +155,7 @@ class MockTTSEngine(BaseTTSEngine):
         voice: VoiceRecord,
         language: str = "Auto",
         speed: float = 1.0,
+        instruct: str | None = None,
     ) -> SynthesisResult:
         with self._lock:
             if not self.is_loaded:
@@ -263,7 +298,7 @@ class Qwen3TTSEngine(BaseTTSEngine):
 
     @property
     def engine_name(self) -> str:
-        return "faster-qwen3" if self._using_faster else self.settings.tts_engine
+        return "faster-qwen3" if self._using_faster else "qwen3"
 
     @property
     def device_label(self) -> str:
@@ -514,6 +549,7 @@ class Qwen3TTSEngine(BaseTTSEngine):
         voice: VoiceRecord,
         language: str = "Auto",
         speed: float = 1.0,
+        instruct: str | None = None,
     ) -> SynthesisResult:
         with self._lock:
             if self._model is None or not self.is_loaded:
@@ -581,9 +617,429 @@ class Qwen3TTSEngine(BaseTTSEngine):
             return result
 
 
+def _ensure_cosyvoice_sys_path(repo_dir: Path | None) -> None:
+    """Add CosyVoice repo and its Matcha-TTS submodule to sys.path when present."""
+    candidates: list[Path] = []
+    if repo_dir is not None:
+        candidates.append(repo_dir)
+    candidates.extend([Path("/opt/CosyVoice"), Path("/app/CosyVoice")])
+
+    for base in candidates:
+        if not base.exists():
+            continue
+        for p in (base, base / "third_party" / "Matcha-TTS"):
+            if p.exists():
+                p_str = str(p)
+                if p_str not in sys.path:
+                    sys.path.insert(0, p_str)
+        break
+
+
+def _has_cosyvoice_inline_tags(text: str) -> bool:
+    return bool(_COSYVOICE_TAG_PATTERN.search(text))
+
+
+def _tensor_to_mono_float32(tensor: Any) -> np.ndarray:
+    if hasattr(tensor, "detach"):
+        arr = tensor.detach().cpu().float().numpy()
+    else:
+        arr = np.asarray(tensor, dtype=np.float32)
+    if arr.ndim == 2:
+        # CosyVoice yields [1, N] tensors
+        arr = arr[0] if arr.shape[0] == 1 else np.mean(arr, axis=0, dtype=np.float32)
+    elif arr.ndim > 2:
+        arr = arr.reshape(-1)
+    return arr.astype(np.float32, copy=False)
+
+
+class CosyVoiceEngine(BaseTTSEngine):
+    """CosyVoice 2 / 3 inference engine with zero-shot cloning, inline tags, and instruct2."""
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self._model: Any = None
+        self._device: str = "cpu"
+        self._cosyvoice_version: int = 2
+        self._spk_cache_sigs: dict[str, str] = {}
+
+    @property
+    def engine_name(self) -> str:
+        return f"cosyvoice{self._cosyvoice_version}" if self.is_loaded else "cosyvoice"
+
+    @property
+    def device_label(self) -> str:
+        return self._device
+
+    @property
+    def supports_instruct(self) -> bool:
+        return True
+
+    @property
+    def supported_inline_tags(self) -> tuple[str, ...]:
+        return tuple(COSYVOICE_INLINE_TAGS)
+
+    @property
+    def supported_engine_types(self) -> tuple[str, ...]:
+        return ("cosyvoice",)
+
+    @staticmethod
+    def _detect_version(model_dir: Path, model_id: str) -> int:
+        if (model_dir / "cosyvoice3.yaml").exists():
+            return 3
+        if (model_dir / "cosyvoice2.yaml").exists():
+            return 2
+        if (model_dir / "cosyvoice.yaml").exists():
+            return 1
+        return 3 if "cosyvoice3" in model_id.lower() else 2
+
+    def _format_prompt_text(self, ref_text: str) -> str:
+        clean = ref_text.strip()
+        if not clean:
+            return ""
+        if self._cosyvoice_version >= 3 and "<|endofprompt|>" not in clean:
+            return f"You are a helpful assistant.<|endofprompt|>{clean}"
+        return clean
+
+    def _format_cross_lingual_text(self, text: str) -> str:
+        if self._cosyvoice_version >= 3 and "<|endofprompt|>" not in text:
+            return f"You are a helpful assistant.<|endofprompt|>{text}"
+        return text
+
+    def _format_instruct_text(self, instruct: str) -> str:
+        clean = instruct.strip()
+        if "<|endofprompt|>" in clean:
+            return clean
+        if self._cosyvoice_version >= 3:
+            if not clean.lower().startswith("you are a helpful assistant"):
+                clean = f"You are a helpful assistant. {clean}"
+            return f"{clean}<|endofprompt|>"
+        return f"{clean}<|endofprompt|>"
+
+    def load_model(self, model_id: str, model_path: str | Path) -> None:
+        with self._lock:
+            self._unload_unlocked()
+            _ensure_cosyvoice_sys_path(self.settings.tts_cosyvoice_repo_dir)
+
+            try:
+                from cosyvoice.cli.cosyvoice import AutoModel
+            except ImportError as exc:
+                raise RuntimeError(
+                    "CosyVoice runtime is not installed. Use the CosyVoice Docker image "
+                    "(Dockerfile.cosyvoice.jetson / Dockerfile.cosyvoice.cuda) or set "
+                    "TTS_COSYVOICE_REPO_DIR to a cloned FunAudioLLM/CosyVoice repository."
+                ) from exc
+
+            model_dir = Path(model_path)
+            source = str(model_dir) if model_dir.exists() else model_id
+            version = self._detect_version(model_dir, model_id)
+            cuda_ok, _ = _detect_cuda()
+            use_cuda = cuda_ok and self.settings.tts_device.lower() != "cpu"
+            fp16 = bool(self.settings.tts_cosyvoice_fp16 and use_cuda)
+
+            kwargs: dict[str, Any] = {"model_dir": source, "fp16": fp16}
+            if use_cuda and self.settings.tts_cosyvoice_load_trt:
+                kwargs["load_trt"] = True
+            if use_cuda and self.settings.tts_cosyvoice_load_vllm and version >= 2:
+                kwargs["load_vllm"] = True
+
+            logger.info(
+                "Loading CosyVoice%d model from '%s' (cuda=%s, fp16=%s, trt=%s, vllm=%s)",
+                version,
+                source,
+                use_cuda,
+                fp16,
+                kwargs.get("load_trt", False),
+                kwargs.get("load_vllm", False),
+            )
+            try:
+                self._model = AutoModel(**kwargs)
+            except TypeError:
+                # Fallback for older AutoModel / CosyVoice v1 signatures
+                self._model = AutoModel(model_dir=source, fp16=fp16)
+
+            self._device = "cuda:0" if use_cuda else "cpu"
+            self._cosyvoice_version = version
+            self._active_model_id = model_id
+            self._active_model_path = model_dir
+            self._spk_cache_sigs.clear()
+            logger.info(
+                "Successfully loaded CosyVoice%d model '%s' on %s (sr=%s)",
+                version,
+                model_id,
+                self._device,
+                getattr(self._model, "sample_rate", TARGET_SAMPLE_RATE),
+            )
+
+    def _unload_unlocked(self) -> None:
+        self._spk_cache_sigs.clear()
+        if self._model is not None:
+            del self._model
+            self._model = None
+        self._active_model_id = None
+        self._active_model_path = None
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def unload_model(self) -> None:
+        with self._lock:
+            self._unload_unlocked()
+
+    def invalidate_voice_cache(self, voice_id: str) -> None:
+        with self._lock:
+            self._spk_cache_sigs.pop(voice_id, None)
+            frontend = getattr(self._model, "frontend", None)
+            spk2info = getattr(frontend, "spk2info", None)
+            if isinstance(spk2info, dict):
+                spk2info.pop(voice_id, None)
+
+    def _ensure_zero_shot_spk_cached(self, voice: VoiceRecord, prompt_text: str) -> str:
+        sig = f"{voice.updated_at.isoformat()}|{prompt_text}|{voice.clip_path}"
+        if self._spk_cache_sigs.get(voice.id) == sig:
+            return voice.id
+
+        add_fn = getattr(self._model, "add_zero_shot_spk", None)
+        if callable(add_fn):
+            try:
+                add_fn(prompt_text, str(voice.clip_path), voice.id)
+                self._spk_cache_sigs[voice.id] = sig
+                return voice.id
+            except Exception as exc:
+                logger.debug("CosyVoice add_zero_shot_spk skipped (%s); using direct wav", exc)
+        return ""
+
+    @staticmethod
+    def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            sig = inspect.signature(fn)
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                return fn(*args, **kwargs)
+            filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            return fn(*args, **filtered)
+        except (TypeError, ValueError):
+            return fn(*args, **kwargs)
+
+    def synthesize(
+        self,
+        *,
+        text: str,
+        voice: VoiceRecord,
+        language: str = "Auto",
+        speed: float = 1.0,
+        instruct: str | None = None,
+    ) -> SynthesisResult:
+        with self._lock:
+            if self._model is None or not self.is_loaded:
+                raise EngineNotReadyError(
+                    "No CosyVoice model is loaded. Download and load a CosyVoice 2/3 model via /v1/models first."
+                )
+
+            t0 = time.perf_counter()
+            sr = int(getattr(self._model, "sample_rate", TARGET_SAMPLE_RATE))
+            clip_path = str(voice.clip_path)
+            clean_instruct = (instruct or "").strip()
+            ref_text = voice.ref_text.strip()
+            has_tags = _has_cosyvoice_inline_tags(text)
+
+            if clean_instruct and hasattr(self._model, "inference_instruct2"):
+                mode = "instruct2"
+                instruct_text = self._format_instruct_text(clean_instruct)
+                gen = self._call_with_supported_kwargs(
+                    self._model.inference_instruct2,
+                    text,
+                    instruct_text,
+                    clip_path,
+                    stream=False,
+                    speed=speed,
+                )
+            elif (not ref_text or has_tags) and hasattr(self._model, "inference_cross_lingual"):
+                mode = "cross_lingual"
+                cross_text = self._format_cross_lingual_text(text)
+                gen = self._call_with_supported_kwargs(
+                    self._model.inference_cross_lingual,
+                    cross_text,
+                    clip_path,
+                    stream=False,
+                    speed=speed,
+                )
+            else:
+                mode = "zero_shot"
+                prompt_text = self._format_prompt_text(ref_text)
+                cached_spk_id = self._ensure_zero_shot_spk_cached(voice, prompt_text)
+                if cached_spk_id:
+                    gen = self._call_with_supported_kwargs(
+                        self._model.inference_zero_shot,
+                        text,
+                        "",
+                        "",
+                        zero_shot_spk_id=cached_spk_id,
+                        stream=False,
+                        speed=speed,
+                    )
+                else:
+                    gen = self._call_with_supported_kwargs(
+                        self._model.inference_zero_shot,
+                        text,
+                        prompt_text,
+                        clip_path,
+                        stream=False,
+                        speed=speed,
+                    )
+
+            chunks: list[np.ndarray] = []
+            for item in gen:
+                speech = item["tts_speech"] if isinstance(item, dict) else item
+                chunks.append(_tensor_to_mono_float32(speech))
+
+            if not chunks:
+                raise RuntimeError("CosyVoice synthesis returned no audio frames.")
+
+            audio = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+
+            elapsed = time.perf_counter() - t0
+            result = SynthesisResult(
+                audio=audio,
+                sample_rate=sr,
+                generation_seconds=round(elapsed, 4),
+                audio_duration=round(len(audio) / sr, 3),
+            )
+            logger.info(
+                "Synthesized voice=%s backend=%s mode=%s audio=%.2fs gen=%.2fs rtf=%.2fx",
+                voice.id,
+                self.engine_name,
+                mode,
+                result.audio_duration,
+                result.generation_seconds,
+                result.rtf,
+            )
+            return result
+
+
+class AutoTTSEngine(BaseTTSEngine):
+    """Multi-engine router that dispatches models to Qwen3TTSEngine or CosyVoiceEngine."""
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self._backends: dict[str, BaseTTSEngine] = {
+            "qwen3": Qwen3TTSEngine(settings),
+            "cosyvoice": CosyVoiceEngine(settings),
+        }
+        self._active_backend_key: str | None = None
+
+    @staticmethod
+    def _resolve_backend_key(model_id: str, model_path: str | Path) -> str:
+        p = Path(model_path)
+        if p.exists() and (
+            (p / "cosyvoice3.yaml").exists()
+            or (p / "cosyvoice2.yaml").exists()
+            or (p / "cosyvoice.yaml").exists()
+        ):
+            return "cosyvoice"
+        if "cosyvoice" in model_id.lower():
+            return "cosyvoice"
+        return "qwen3"
+
+    @property
+    def _active_backend(self) -> BaseTTSEngine | None:
+        if self._active_backend_key is None:
+            return None
+        return self._backends.get(self._active_backend_key)
+
+    @property
+    def engine_name(self) -> str:
+        backend = self._active_backend
+        return backend.engine_name if backend is not None else "auto"
+
+    @property
+    def active_model_id(self) -> str | None:
+        backend = self._active_backend
+        return backend.active_model_id if backend is not None else None
+
+    @property
+    def is_loaded(self) -> bool:
+        backend = self._active_backend
+        return backend.is_loaded if backend is not None else False
+
+    @property
+    def device_label(self) -> str:
+        backend = self._active_backend
+        return backend.device_label if backend is not None else "auto"
+
+    @property
+    def supports_instruct(self) -> bool:
+        backend = self._active_backend
+        return backend.supports_instruct if backend is not None else True
+
+    @property
+    def supported_inline_tags(self) -> tuple[str, ...]:
+        backend = self._active_backend
+        return backend.supported_inline_tags if backend is not None else ()
+
+    @property
+    def supported_engine_types(self) -> tuple[str, ...]:
+        return ("qwen3", "cosyvoice")
+
+    def load_model(self, model_id: str, model_path: str | Path) -> None:
+        with self._lock:
+            target_key = self._resolve_backend_key(model_id, model_path)
+            if self._active_backend_key is not None and self._active_backend_key != target_key:
+                self._backends[self._active_backend_key].unload_model()
+                self._active_backend_key = None
+            target = self._backends[target_key]
+            target.load_model(model_id, model_path)
+            self._active_backend_key = target_key
+            self._active_model_id = model_id
+            self._active_model_path = Path(model_path)
+
+    def unload_model(self) -> None:
+        with self._lock:
+            if self._active_backend_key is not None:
+                self._backends[self._active_backend_key].unload_model()
+                self._active_backend_key = None
+            self._active_model_id = None
+            self._active_model_path = None
+
+    def invalidate_voice_cache(self, voice_id: str) -> None:
+        with self._lock:
+            for backend in self._backends.values():
+                backend.invalidate_voice_cache(voice_id)
+
+    def synthesize(
+        self,
+        *,
+        text: str,
+        voice: VoiceRecord,
+        language: str = "Auto",
+        speed: float = 1.0,
+        instruct: str | None = None,
+    ) -> SynthesisResult:
+        with self._lock:
+            backend = self._active_backend
+            if backend is None or not backend.is_loaded:
+                raise EngineNotReadyError(
+                    "No TTS model is currently loaded. Download and load a model via /v1/models first."
+                )
+            return backend.synthesize(
+                text=text,
+                voice=voice,
+                language=language,
+                speed=speed,
+                instruct=instruct,
+            )
+
+
 def create_tts_engine(settings: Settings) -> BaseTTSEngine:
     if settings.tts_engine == "mock":
         return MockTTSEngine(settings)
+    if settings.tts_engine == "cosyvoice":
+        return CosyVoiceEngine(settings)
+    if settings.tts_engine == "auto":
+        return AutoTTSEngine(settings)
     return Qwen3TTSEngine(settings)
 
 

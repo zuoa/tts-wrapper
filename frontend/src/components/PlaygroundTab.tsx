@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   Clock,
@@ -46,6 +46,26 @@ const SAMPLE_PROMPTS = [
   },
 ]
 
+const INSTRUCT_PRESETS = [
+  { label: '开心带笑', value: '用开心、带着轻笑的语气说这句话' },
+  { label: '温柔低语', value: '用温柔、轻声耳语的语气说这句话' },
+  { label: '严肃播报', value: '用沉稳、严肃的新闻播报语气说这句话' },
+  { label: '激动兴奋', value: '用非常兴奋激动的语气说这句话' },
+  { label: '四川话', value: '用四川话说这句话' },
+  { label: '粤语', value: '请用广东话表达。' },
+]
+
+const INLINE_TAG_LABELS: Record<string, string> = {
+  '[laughter]': '[laughter] 笑声',
+  '[breath]': '[breath] 换气',
+  '[sigh]': '[sigh] 叹气',
+  '[cough]': '[cough] 咳嗽',
+  '[quick_breath]': '[quick_breath] 吸气',
+  '[lipsmack]': '[lipsmack] 咂嘴',
+  '<laughter>...</laughter>': '<laughter>笑着说</laughter>',
+  '<strong>...</strong>': '<strong>重音</strong>',
+}
+
 export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   systemInfo,
   voices,
@@ -54,6 +74,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   onNavigate,
 }) => {
   const [text, setText] = useState(SAMPLE_PROMPTS[0].text)
+  const [instruct, setInstruct] = useState('')
   const [language, setLanguage] = useState('Auto')
   const [format, setFormat] = useState<AudioFormat>('wav')
   const [speed, setSpeed] = useState(1.0)
@@ -63,6 +84,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
   const [history, setHistory] = useState<SynthesisHistoryItem[]>([])
   const [activeAudio, setActiveAudio] = useState<SynthesisHistoryItem | null>(null)
   const [previewingVoice, setPreviewingVoice] = useState(false)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
     if (!synthesizing) {
@@ -101,6 +123,39 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
     ? ['wav', 'mp3', 'flac', 'ogg', 'opus']
     : ['wav', 'flac', 'ogg']
 
+  const supportsInstruct = Boolean(systemInfo?.supports_instruct)
+  const inlineTags = systemInfo?.supported_inline_tags || []
+
+  const insertInlineTag = (tag: string) => {
+    const el = textareaRef.current
+    const insertion =
+      tag === '<laughter>...</laughter>'
+        ? '<laughter>哈哈</laughter>'
+        : tag === '<strong>...</strong>'
+          ? '<strong>重点</strong>'
+          : tag
+    if (!el) {
+      setText((prev) => `${prev}${insertion}`)
+      return
+    }
+    const start = el.selectionStart ?? text.length
+    const end = el.selectionEnd ?? text.length
+    const selected = text.slice(start, end)
+    let snippet = insertion
+    if (selected && tag === '<laughter>...</laughter>') {
+      snippet = `<laughter>${selected}</laughter>`
+    } else if (selected && tag === '<strong>...</strong>') {
+      snippet = `<strong>${selected}</strong>`
+    }
+    const next = text.slice(0, start) + snippet + text.slice(end)
+    setText(next)
+    window.requestAnimationFrame(() => {
+      el.focus()
+      const cursor = start + snippet.length
+      el.setSelectionRange(cursor, cursor)
+    })
+  }
+
   const handleSynthesize = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!selectedVoice) {
@@ -122,6 +177,7 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
         response_format: format,
         speed,
         model: systemInfo?.active_model || systemInfo?.default_model,
+        instructions: supportsInstruct ? instruct.trim() || undefined : undefined,
       })
 
       const item: SynthesisHistoryItem = {
@@ -276,7 +332,23 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               <label className="text-xs font-medium text-slate-300">合成文本</label>
               <span className="text-xs text-slate-500">{text.length} / 5000 字</span>
             </div>
+            {inlineTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-400">快捷情绪标签：</span>
+                {inlineTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => insertInlineTag(tag)}
+                    className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-200 transition hover:bg-cyan-500/20"
+                  >
+                    {INLINE_TAG_LABELS[tag] || tag}
+                  </button>
+                ))}
+              </div>
+            )}
             <textarea
+              ref={textareaRef}
               rows={6}
               maxLength={5000}
               value={text}
@@ -285,6 +357,46 @@ export const PlaygroundTab: React.FC<PlaygroundTabProps> = ({
               className="w-full resize-y rounded-xl border border-slate-700 bg-slate-950 p-3.5 text-sm leading-relaxed text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none focus:ring-1 focus:ring-indigo-500"
             />
           </div>
+
+          {/* Optional Natural Language Instruct (CosyVoice 2/3) */}
+          {supportsInstruct && (
+            <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium text-slate-200">
+                  情绪 / 风格指令（可选，Instruct2）
+                </label>
+                <div className="flex flex-wrap gap-1">
+                  {INSTRUCT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setInstruct(preset.value)}
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 transition hover:border-indigo-500/60 hover:text-white"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                  {instruct && (
+                    <button
+                      type="button"
+                      onClick={() => setInstruct('')}
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-400 hover:text-rose-300"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+              </div>
+              <input
+                type="text"
+                maxLength={500}
+                value={instruct}
+                onChange={(e) => setInstruct(e.target.value)}
+                placeholder="例如：用开心、带着轻笑的语气说这句话 / 用四川话说这句话（留空则按原音色正常合成）"
+                className="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+              />
+            </div>
+          )}
 
           {/* Parameters Row */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">

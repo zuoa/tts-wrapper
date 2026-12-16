@@ -1,0 +1,67 @@
+# ==============================================================================
+# Production Dockerfile for CosyVoice 2 / 3 on x86_64 CUDA GPU Servers
+# ==============================================================================
+# Build:
+#   docker build -f Dockerfile.cosyvoice.cuda -t tts-wrapper:cosyvoice-cuda .
+
+ARG BASE_IMAGE=pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+
+# ---------- Stage 1: Build React Frontend ----------
+FROM node:22-slim AS frontend-builder
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json* ./
+RUN npm install
+COPY frontend/ ./
+RUN npm run build
+
+# ---------- Stage 2: CUDA + CosyVoice Runtime ----------
+FROM ${BASE_IMAGE} AS runtime
+
+ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG COSYVOICE_REPO=https://github.com/FunAudioLLM/CosyVoice.git
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_ENDPOINT=https://hf-mirror.com \
+    TTS_DATA_DIR=/data \
+    TTS_STATIC_DIR=/app/static \
+    TTS_ENGINE=cosyvoice \
+    TTS_DEFAULT_MODEL=FunAudioLLM/Fun-CosyVoice3-0.5B-2512 \
+    TTS_COSYVOICE_REPO_DIR=/opt/CosyVoice \
+    TTS_COSYVOICE_FP16=true \
+    TTS_DEVICE=auto \
+    PYTHONPATH=/app/backend:/opt/CosyVoice:/opt/CosyVoice/third_party/Matcha-TTS
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ffmpeg \
+    libsndfile1 \
+    sox \
+    curl \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --recursive "${COSYVOICE_REPO}" /opt/CosyVoice
+
+WORKDIR /app
+
+COPY requirements-cosyvoice-jetson.txt ./
+RUN pip install --upgrade pip && \
+    pip install -i "${PIP_INDEX_URL}" -r requirements-cosyvoice-jetson.txt && \
+    (pip install -i "${PIP_INDEX_URL}" wetext || true)
+
+COPY backend/ /app/backend/
+COPY scripts/ /app/scripts/
+COPY --from=frontend-builder /frontend/dist /app/static
+
+RUN mkdir -p /data/models /data/voices
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://localhost:8000/healthz || exit 1
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
