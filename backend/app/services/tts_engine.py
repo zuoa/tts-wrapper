@@ -163,6 +163,91 @@ class MockTTSEngine(BaseTTSEngine):
             )
 
 
+def _cuda_graph_safe_sample_logits(
+    logits,
+    *,
+    temperature: float,
+    top_k: int,
+    top_p: float,
+    do_sample: bool,
+    suppress_mask=None,
+    suppress_tokens=None,
+):
+    """CUDA-graph-safe categorical sampler equivalent to faster_qwen3_tts.sampling.sample_logits.
+
+    PyTorch 2.4 (Jetson L4T r36.4) fails to capture `torch.multinomial` inside
+    `torch.cuda.graph(...)`. Using the exponential-race / Gumbel-max identity
+    `argmax(probs / Exp(1))` produces the exact same categorical distribution
+    without triggering host syncs or unsupported capture ops.
+    """
+    import torch
+    import torch.nn.functional as F
+
+    logits = logits.clone()
+    if suppress_mask is not None:
+        logits[..., suppress_mask] = float("-inf")
+    if suppress_tokens:
+        logits[..., list(suppress_tokens)] = float("-inf")
+    if not do_sample:
+        return torch.argmax(logits, dim=-1)
+    logits = logits / temperature
+    if top_k > 0:
+        topk_vals, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+        logits = torch.where(
+            logits < topk_vals[..., -1:],
+            torch.full_like(logits, float("-inf")),
+            logits,
+        )
+    if top_p < 1.0:
+        sorted_logits, sorted_indices = torch.sort(logits, descending=True)
+        probs = F.softmax(sorted_logits.float(), dim=-1)
+        cumulative_probs = torch.cumsum(probs, dim=-1)
+        sorted_indices_to_remove = cumulative_probs > top_p
+        sorted_indices_to_remove[..., 0] = False
+        sorted_logits[sorted_indices_to_remove] = float("-inf")
+        logits = torch.full_like(logits, float("-inf"))
+        logits.scatter_(-1, sorted_indices, sorted_logits)
+    probs = F.softmax(logits.float(), dim=-1)
+    exp_noise = torch.empty_like(probs).exponential_(1.0).clamp_min_(1e-12)
+    return torch.argmax(probs / exp_noise, dim=-1)
+
+
+def _patch_faster_qwen3_for_torch24() -> None:
+    """Patch faster_qwen3_tts sampling for PyTorch < 2.5 CUDA graph capture compatibility."""
+    import torch
+
+    ver_parts = torch.__version__.split("+", 1)[0].split(".")
+    try:
+        major_minor = (int(ver_parts[0]), int(ver_parts[1]))
+    except (IndexError, ValueError):
+        return
+    if major_minor >= (2, 5):
+        return
+
+    import faster_qwen3_tts.sampling as sampling_mod
+
+    if getattr(sampling_mod.sample_logits, "_tts_wrapper_patched", False):
+        return
+
+    _cuda_graph_safe_sample_logits._tts_wrapper_patched = True  # type: ignore[attr-defined]
+    sampling_mod.sample_logits = _cuda_graph_safe_sample_logits
+    for mod_name in (
+        "faster_qwen3_tts.predictor_graph",
+        "faster_qwen3_tts.generate",
+        "faster_qwen3_tts.streaming",
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=["sample_logits"])
+            if hasattr(mod, "sample_logits"):
+                mod.sample_logits = _cuda_graph_safe_sample_logits
+        except Exception:
+            pass
+    logger.info(
+        "Applied PyTorch %s CUDA-graph-safe sampling patch for faster-qwen3-tts",
+        torch.__version__,
+    )
+
+
 class Qwen3TTSEngine(BaseTTSEngine):
     """Production Qwen3-TTS inference engine with faster-qwen3-tts (CUDA Graphs) and qwen-tts fallback."""
 
@@ -173,6 +258,7 @@ class Qwen3TTSEngine(BaseTTSEngine):
         self._dtype: Any = None
         self._attn_impl: str = "sdpa"
         self._using_faster: bool = False
+        self._faster_disabled_due_to_error: bool = False
         self._prompt_cache: dict[str, tuple[str, Any]] = {}
 
     @property
@@ -231,6 +317,7 @@ class Qwen3TTSEngine(BaseTTSEngine):
     ) -> Any:
         from faster_qwen3_tts import FasterQwen3TTS
 
+        _patch_faster_qwen3_for_torch24()
         faster_attn = attn_impl if attn_impl in {"sdpa", "flash_attention_2"} else "sdpa"
         logger.info(
             "Loading FasterQwen3TTS (CUDA Graphs) from '%s' on device=%s dtype=%s attn=%s max_seq_len=%d",
@@ -293,7 +380,11 @@ class Qwen3TTSEngine(BaseTTSEngine):
             source = str(model_path) if Path(model_path).exists() else model_id
 
             loaded_faster = False
-            if self.settings.tts_use_faster_engine and device.startswith("cuda"):
+            if (
+                self.settings.tts_use_faster_engine
+                and not self._faster_disabled_due_to_error
+                and device.startswith("cuda")
+            ):
                 try:
                     self._model = self._load_faster_model_unlocked(source, device, dtype, attn_impl)
                     loaded_faster = True
@@ -451,6 +542,7 @@ class Qwen3TTSEngine(BaseTTSEngine):
                         "faster-qwen3-tts synthesis failed (%s); falling back to standard qwen-tts engine and retrying.",
                         exc,
                     )
+                    self._faster_disabled_due_to_error = True
                     self._fallback_to_standard_unlocked()
                     wavs, sr = self._synthesize_standard_unlocked(
                         text=text,

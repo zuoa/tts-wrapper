@@ -39,8 +39,9 @@ def _make_voice(tmp_path: Path, voice_id: str = "voice_test123", ref_text: str =
     )
 
 
-def _install_fake_torch(monkeypatch, cuda_available: bool = True):
+def _install_fake_torch(monkeypatch, cuda_available: bool = True, version: str = "2.5.1"):
     fake_torch = types.ModuleType("torch")
+    fake_torch.__version__ = version
     fake_torch.bfloat16 = "bfloat16"
     fake_torch.float16 = "float16"
     fake_torch.float32 = "float32"
