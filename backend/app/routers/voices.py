@@ -7,11 +7,12 @@ from typing import Literal
 
 import anyio
 import soundfile as sf
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse
 
 from app.auth import verify_api_key
 from app.schemas import VoiceInfo, VoiceListResponse, VoiceUpdateRequest
+from app.services.audio_enhancer import enhance_reference_audio
 from app.services.audio_processor import AudioProcessingError, process_uploaded_voice
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,10 @@ async def create_voice(
         default=False,
         description="Use configured ASR backend to transcribe reference clip when ref_text is empty.",
     ),
+    denoise: bool = Form(
+        default=False,
+        description="Apply AI vocal enhancement (ClearVoice MossFormer2_SE_48K / ffmpeg fallback) to clean background noise.",
+    ),
 ) -> VoiceInfo:
     settings = request.app.state.settings
     voice_store = request.app.state.voice_store
@@ -94,11 +99,25 @@ async def create_voice(
             detail={"error": {"message": str(exc), "type": "invalid_request_error", "code": "invalid_audio"}},
         ) from exc
 
+    clip_audio = processed.clip_audio
+    clip_sr = processed.sample_rate
+    if denoise:
+        model_manager = request.app.state.model_manager
+        clip_audio, clip_sr, _enhancer = await anyio.to_thread.run_sync(
+            lambda: enhance_reference_audio(
+                clip_audio,
+                clip_sr,
+                models_dir=settings.models_dir,
+                hf_endpoint=model_manager.hf_endpoint,
+                hf_token=settings.hf_token,
+            )
+        )
+
     final_ref_text = ref_text.strip()
     if not final_ref_text and auto_transcribe and asr.name != "none":
         try:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-                sf.write(tmp.name, processed.clip_audio, processed.sample_rate, subtype="PCM_16")
+                sf.write(tmp.name, clip_audio, clip_sr, subtype="PCM_16")
                 transcribed = await anyio.to_thread.run_sync(asr.transcribe, Path(tmp.name), language)
                 if transcribed:
                     final_ref_text = transcribed
@@ -111,10 +130,10 @@ async def create_voice(
         language=language,
         ref_text=final_ref_text,
         original_audio=processed.original_audio,
-        clip_audio=processed.clip_audio,
-        sample_rate=processed.sample_rate,
+        clip_audio=clip_audio,
+        sample_rate=clip_sr,
         original_duration=processed.original_duration,
-        clip_duration=processed.clip_duration,
+        clip_duration=round(len(clip_audio) / clip_sr, 3),
         clip_start=processed.clip_start,
         clip_end=processed.clip_end,
     )
@@ -184,6 +203,55 @@ async def update_voice(voice_id: str, body: VoiceUpdateRequest, request: Request
         clip_duration=clip_duration,
     )
     engine.invalidate_voice_cache(voice_id)
+    assert updated is not None
+    return updated.to_schema()
+
+
+@router.post("/{voice_id}/enhance", response_model=VoiceInfo)
+async def enhance_voice(voice_id: str, request: Request, response: Response) -> VoiceInfo:
+    """Re-extract the reference clip from original audio and run AI speech enhancement."""
+    settings = request.app.state.settings
+    voice_store = request.app.state.voice_store
+    model_manager = request.app.state.model_manager
+    engine = request.app.state.engine
+
+    existing = voice_store.get(voice_id)
+    if existing is None or existing.id != voice_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"message": f"Voice '{voice_id}' not found.", "type": "not_found_error"}},
+        )
+
+    # Start from original_path segment when available so repeated enhance calls stay clean
+    if existing.original_path.exists():
+        orig_audio, sr = sf.read(str(existing.original_path), dtype="float32", always_2d=False)
+        start_idx = max(0, int(existing.clip_start * sr))
+        end_idx = min(len(orig_audio), int(existing.clip_end * sr))
+        source_clip = orig_audio[start_idx:end_idx] if end_idx > start_idx else orig_audio
+    elif existing.clip_path.exists():
+        source_clip, sr = sf.read(str(existing.clip_path), dtype="float32", always_2d=False)
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error": {"message": "Audio file not found on disk.", "type": "not_found_error"}},
+        )
+
+    enhanced_clip, out_sr, backend_used = await anyio.to_thread.run_sync(
+        lambda: enhance_reference_audio(
+            source_clip,
+            int(sr),
+            models_dir=settings.models_dir,
+            hf_endpoint=model_manager.hf_endpoint,
+            hf_token=settings.hf_token,
+        )
+    )
+    updated = voice_store.update(
+        voice_id,
+        clip_audio=enhanced_clip,
+        clip_duration=round(len(enhanced_clip) / out_sr, 3),
+    )
+    engine.invalidate_voice_cache(voice_id)
+    response.headers["X-Enhancer-Backend"] = backend_used
     assert updated is not None
     return updated.to_schema()
 

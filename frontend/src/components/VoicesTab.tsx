@@ -7,6 +7,7 @@ import {
   Mic,
   Play,
   Scissors,
+  Sparkles,
   Square,
   Trash2,
   UploadCloud,
@@ -17,6 +18,7 @@ import type { SystemInfo, VoiceInfo } from '../types'
 import {
   createVoice,
   deleteVoice,
+  enhanceVoice,
   fetchVoiceSampleBlobUrl,
   updateVoice,
 } from '../lib/api'
@@ -46,6 +48,8 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
   const [clipStart, setClipStart] = useState('')
   const [clipEnd, setClipEnd] = useState('')
   const [autoTranscribe, setAutoTranscribe] = useState(false)
+  const [denoise, setDenoise] = useState(true)
+  const [enhancingId, setEnhancingId] = useState<string | null>(null)
 
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -172,6 +176,7 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
       fd.append('auto_clip', String(autoClip))
       fd.append('target_clip_seconds', String(targetClipSeconds))
       fd.append('auto_transcribe', String(autoTranscribe))
+      fd.append('denoise', String(denoise))
 
       if (showManualRange) {
         if (clipStart.trim() !== '') fd.append('clip_start', clipStart.trim())
@@ -221,6 +226,23 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
       onVoicesChanged()
     } catch (err) {
       setError(err instanceof Error ? err.message : '删除失败')
+    }
+  }
+
+  const handleEnhance = async (voice: VoiceInfo) => {
+    setError(null)
+    setSuccessMsg(null)
+    setEnhancingId(voice.id)
+    try {
+      const { backend } = await enhanceVoice(voice.id)
+      setSuccessMsg(
+        `音色「${voice.name}」人声降噪净化完成（引擎：${backend}），可点击试听截取片段或直接测试合成。`,
+      )
+      onVoicesChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '人声降噪净化失败')
+    } finally {
+      setEnhancingId(null)
     }
   }
 
@@ -427,6 +449,24 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
             </div>
           )}
 
+          <div className="flex items-center justify-between border-t border-slate-800/80 pt-3">
+            <div>
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-200">
+                <Sparkles className="h-3.5 w-3.5 text-cyan-400" />
+                AI 人声降噪净化（推荐开启）
+              </label>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                使用 ClearVoice 48kHz 去除背景底噪与混响，避免克隆出混浊背景音（首次处理约需 30–60s）
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={denoise}
+              onChange={(e) => setDenoise(e.target.checked)}
+              className="h-4 w-4 shrink-0 accent-cyan-500"
+            />
+          </div>
+
           <button
             type="button"
             onClick={() => setShowManualRange((v) => !v)}
@@ -614,6 +654,25 @@ export const VoicesTab: React.FC<VoicesTabProps> = ({
                       }`}
                     >
                       {isPlayingOrig ? '收起原始音频' : '试听完整原音'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={enhancingId === v.id}
+                      onClick={() => handleEnhance(v)}
+                      className="flex items-center gap-1 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-xs text-cyan-200 transition hover:bg-cyan-500/20 disabled:opacity-50"
+                      title="使用 ClearVoice 48kHz 对参考片段进行人声去噪提纯"
+                    >
+                      {enhancingId === v.id ? (
+                        <>
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          正在净化...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles className="h-3 w-3" />
+                          一键人声净化
+                        </>
+                      )}
                     </button>
                   </div>
 

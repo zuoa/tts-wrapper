@@ -94,6 +94,16 @@ export async function deleteVoice(voiceId: string): Promise<void> {
   return handleJsonResponse<void>(resp)
 }
 
+export async function enhanceVoice(voiceId: string): Promise<{ voice: VoiceInfo; backend: string }> {
+  const resp = await fetch(`/v1/voices/${encodeURIComponent(voiceId)}/enhance`, {
+    method: 'POST',
+    headers: buildHeaders(),
+  })
+  const backend = resp.headers.get('X-Enhancer-Backend') || 'unknown'
+  const voice = await handleJsonResponse<VoiceInfo>(resp)
+  return { voice, backend }
+}
+
 export async function fetchVoiceSampleBlobUrl(
   voiceId: string,
   kind: 'clip' | 'original' = 'clip',

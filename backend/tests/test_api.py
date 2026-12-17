@@ -122,6 +122,12 @@ def test_full_model_voice_and_openai_speech_flow(client):
     assert patch_resp.status_code == 200
     assert patch_resp.json()["clone_mode"] == "x_vector"
 
+    # 6b. Enhance voice clip via POST /v1/voices/{voice_id}/enhance
+    enhance_resp = client.post(f"/v1/voices/{voice_id}/enhance")
+    assert enhance_resp.status_code == 200
+    assert enhance_resp.json()["id"] == voice_id
+    assert "X-Enhancer-Backend" in enhance_resp.headers
+
     # 7. Delete voice
     del_resp = client.delete(f"/v1/voices/{voice_id}")
     assert del_resp.status_code == 204

@@ -103,6 +103,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "X-Sample-Rate",
             "X-Voice-Id",
             "X-Model-Id",
+            "X-Enhancer-Backend",
         ],
     )
 

@@ -66,6 +66,7 @@ RUN pip3 install --upgrade pip && \
       -c /tmp/l4t-constraints.txt \
       -r requirements-cosyvoice-jetson.txt && \
     (pip3 install -i "${PIP_INDEX_URL}" -c /tmp/l4t-constraints.txt wetext || true) && \
+    (pip3 install -i "${PIP_INDEX_URL}" --no-deps clearvoice==0.1.2 yamlargparse rotary_embedding_torch==0.8.3 python_speech_features==0.6 pydub torchinfo || true) && \
     rm -f /tmp/l4t-constraints.txt
 
 COPY backend/ /app/backend/

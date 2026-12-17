@@ -51,7 +51,8 @@ WORKDIR /app
 COPY requirements-cosyvoice-jetson.txt ./
 RUN pip install --upgrade pip && \
     pip install -i "${PIP_INDEX_URL}" -r requirements-cosyvoice-jetson.txt && \
-    (pip install -i "${PIP_INDEX_URL}" wetext || true)
+    (pip install -i "${PIP_INDEX_URL}" wetext || true) && \
+    (pip install -i "${PIP_INDEX_URL}" --no-deps clearvoice==0.1.2 yamlargparse rotary_embedding_torch==0.8.3 python_speech_features==0.6 pydub torchinfo || true)
 
 COPY backend/ /app/backend/
 COPY scripts/ /app/scripts/

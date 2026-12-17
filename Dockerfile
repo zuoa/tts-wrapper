@@ -65,6 +65,7 @@ RUN pip3 install --upgrade pip && \
       --extra-index-url "${JETSON_PIP_INDEX}" \
       -c /tmp/l4t-constraints.txt \
       -r requirements-jetson.txt && \
+    (pip3 install -i "${PIP_INDEX_URL}" --no-deps clearvoice==0.1.2 yamlargparse rotary_embedding_torch==0.8.3 python_speech_features==0.6 pydub torchinfo || true) && \
     rm -f /tmp/l4t-constraints.txt
 
 # Copy backend source & built frontend bundle
