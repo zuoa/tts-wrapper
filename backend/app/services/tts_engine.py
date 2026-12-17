@@ -635,6 +635,50 @@ def _ensure_cosyvoice_sys_path(repo_dir: Path | None) -> None:
         break
 
 
+def _patch_cosyvoice_low_mem_load() -> None:
+    """Avoid 2x-3x GPU memory spikes during CosyVoiceModel.load on unified-memory devices (Jetson)."""
+    try:
+        import torch
+        from cosyvoice.cli.model import CosyVoice2Model, CosyVoice3Model, CosyVoiceModel
+    except Exception:
+        return
+
+    if getattr(CosyVoice2Model.load, "_tts_wrapper_low_mem", False):
+        return
+
+    def _low_mem_load(self, llm_model, flow_model, hift_model):
+        for attr, ckpt, strip_prefix in (
+            ("llm", llm_model, False),
+            ("flow", flow_model, False),
+            ("hift", hift_model, True),
+        ):
+            module = getattr(self, attr)
+            try:
+                sd = torch.load(ckpt, map_location="cpu", weights_only=True, mmap=True)
+            except TypeError:
+                sd = torch.load(ckpt, map_location="cpu", weights_only=True)
+            if strip_prefix:
+                sd = {k.replace("generator.", ""): v for k, v in sd.items()}
+            try:
+                module.load_state_dict(sd, strict=True, assign=True)
+            except TypeError:
+                module.load_state_dict(sd, strict=True)
+            del sd
+            gc.collect()
+            if getattr(self, "fp16", False) and attr in ("llm", "flow"):
+                module.half()
+            module.to(self.device).eval()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    _low_mem_load._tts_wrapper_low_mem = True  # type: ignore[attr-defined]
+    CosyVoiceModel.load = _low_mem_load
+    CosyVoice2Model.load = _low_mem_load
+    CosyVoice3Model.load = _low_mem_load
+    logger.info("Applied low-peak-memory CosyVoiceModel/2/3.load patch")
+
+
 def _has_cosyvoice_inline_tags(text: str) -> bool:
     return bool(_COSYVOICE_TAG_PATTERN.search(text))
 
@@ -728,6 +772,8 @@ class CosyVoiceEngine(BaseTTSEngine):
                     "(Dockerfile.cosyvoice.jetson / Dockerfile.cosyvoice.cuda) or set "
                     "TTS_COSYVOICE_REPO_DIR to a cloned FunAudioLLM/CosyVoice repository."
                 ) from exc
+
+            _patch_cosyvoice_low_mem_load()
 
             model_dir = Path(model_path)
             source = str(model_dir) if model_dir.exists() else model_id
