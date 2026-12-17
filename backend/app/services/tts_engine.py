@@ -636,8 +636,15 @@ def _ensure_cosyvoice_sys_path(repo_dir: Path | None) -> None:
 
 
 def _patch_cosyvoice_low_mem_load() -> None:
-    """Avoid 2x-3x GPU memory spikes during CosyVoiceModel.load on unified-memory devices (Jetson)."""
+    """Avoid 2x-3x GPU memory spikes during CosyVoiceModel.load on unified-memory devices (Jetson).
+
+    On Ampere+ GPUs (e.g. Jetson Orin SM87) with fp16 enabled, convert llm & flow weights
+    to bfloat16 (same 50% memory savings as fp16, but full fp32 exponent range so Qwen2 LLM
+    activations never overflow and DiT sigma_min=1e-6 never underflows) and run llm_job /
+    token2wav under bfloat16 autocast.
+    """
     try:
+        import functools
         import torch
         from cosyvoice.cli.model import CosyVoice2Model, CosyVoice3Model, CosyVoiceModel
     except Exception:
@@ -646,7 +653,32 @@ def _patch_cosyvoice_low_mem_load() -> None:
     if getattr(CosyVoice2Model.load, "_tts_wrapper_low_mem", False):
         return
 
+    def _wrap_llm_bf16(orig_fn):
+        @functools.wraps(orig_fn)
+        def _wrapped(*args, **kwargs):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                for item in orig_fn(*args, **kwargs):
+                    yield item
+
+        return _wrapped
+
+    def _wrap_flow_bf16(orig_fn):
+        @functools.wraps(orig_fn)
+        def _wrapped(*args, **kwargs):
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = orig_fn(*args, **kwargs)
+            if isinstance(out, tuple) and len(out) >= 1 and hasattr(out[0], "float"):
+                return (out[0].float(), *out[1:])
+            return out
+
+        return _wrapped
+
     def _low_mem_load(self, llm_model, flow_model, hift_model):
+        use_bf16 = bool(
+            getattr(self, "fp16", False)
+            and torch.cuda.is_available()
+            and torch.cuda.is_bf16_supported()
+        )
         for attr, ckpt, strip_prefix in (
             ("llm", llm_model, False),
             ("flow", flow_model, False),
@@ -665,18 +697,24 @@ def _patch_cosyvoice_low_mem_load() -> None:
                 module.load_state_dict(sd, strict=True)
             del sd
             gc.collect()
-            if getattr(self, "fp16", False) and attr in ("llm", "flow"):
-                module.half()
+            if use_bf16 and attr in ("llm", "flow"):
+                module.to(dtype=torch.bfloat16)
             module.to(self.device).eval()
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+        if use_bf16:
+            # Disable internal fp16 autocast and wrap innermost llm/flow inference in bf16 autocast
+            self.fp16 = False
+            self.llm.inference = _wrap_llm_bf16(self.llm.inference)
+            self.flow.inference = _wrap_flow_bf16(self.flow.inference)
+
     _low_mem_load._tts_wrapper_low_mem = True  # type: ignore[attr-defined]
     CosyVoiceModel.load = _low_mem_load
     CosyVoice2Model.load = _low_mem_load
     CosyVoice3Model.load = _low_mem_load
-    logger.info("Applied low-peak-memory CosyVoiceModel/2/3.load patch")
+    logger.info("Applied low-peak-memory BF16 CosyVoiceModel/2/3.load patch")
 
 
 def _has_cosyvoice_inline_tags(text: str) -> bool:
@@ -705,6 +743,7 @@ class CosyVoiceEngine(BaseTTSEngine):
         self._device: str = "cpu"
         self._cosyvoice_version: int = 2
         self._spk_cache_sigs: dict[str, str] = {}
+        self._short_clip_cache: dict[str, tuple[str, Path]] = {}
 
     @property
     def engine_name(self) -> str:
@@ -818,6 +857,7 @@ class CosyVoiceEngine(BaseTTSEngine):
 
     def _unload_unlocked(self) -> None:
         self._spk_cache_sigs.clear()
+        self._clear_short_clip_cache()
         if self._model is not None:
             del self._model
             self._model = None
@@ -832,6 +872,16 @@ class CosyVoiceEngine(BaseTTSEngine):
         except Exception:
             pass
 
+    def _clear_short_clip_cache(self, voice_id: str | None = None) -> None:
+        targets = [voice_id] if voice_id is not None else list(self._short_clip_cache.keys())
+        for vid in targets:
+            entry = self._short_clip_cache.pop(vid, None)
+            if entry is not None:
+                try:
+                    entry[1].unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     def unload_model(self) -> None:
         with self._lock:
             self._unload_unlocked()
@@ -839,10 +889,90 @@ class CosyVoiceEngine(BaseTTSEngine):
     def invalidate_voice_cache(self, voice_id: str) -> None:
         with self._lock:
             self._spk_cache_sigs.pop(voice_id, None)
+            self._clear_short_clip_cache(voice_id)
             frontend = getattr(self._model, "frontend", None)
             spk2info = getattr(frontend, "spk2info", None)
             if isinstance(spk2info, dict):
                 spk2info.pop(voice_id, None)
+
+    def _get_prompt_wav_path(self, voice: VoiceRecord, *, max_seconds: float | None = None) -> str:
+        """Return voice clip path, optionally trimmed to `max_seconds` for low-memory CosyVoice prompts."""
+        if max_seconds is None or voice.clip_duration <= max_seconds + 0.5:
+            return str(voice.clip_path)
+
+        sig = f"{voice.updated_at.isoformat()}|{voice.clip_path}|{max_seconds:.1f}"
+        cached = self._short_clip_cache.get(voice.id)
+        if cached is not None and cached[0] == sig and cached[1].exists():
+            return str(cached[1])
+
+        try:
+            import tempfile
+            import soundfile as sf
+
+            audio, sr = sf.read(str(voice.clip_path), dtype="float32", always_2d=False)
+            max_samples = int(max_seconds * sr)
+            if len(audio) <= max_samples:
+                return str(voice.clip_path)
+            self._clear_short_clip_cache(voice.id)
+            tmp = tempfile.NamedTemporaryFile(
+                prefix=f"cv_prompt_{voice.id}_",
+                suffix=".wav",
+                delete=False,
+            )
+            tmp.close()
+            tmp_path = Path(tmp.name)
+            sf.write(str(tmp_path), audio[:max_samples], sr, subtype="PCM_16")
+            self._short_clip_cache[voice.id] = (sig, tmp_path)
+            logger.info(
+                "Trimmed CosyVoice prompt clip for voice=%s from %.1fs to %.1fs to save GPU memory",
+                voice.id,
+                voice.clip_duration,
+                max_seconds,
+            )
+            return str(tmp_path)
+        except Exception as exc:
+            logger.debug("Failed to trim CosyVoice prompt clip (%s); using original clip", exc)
+            return str(voice.clip_path)
+
+    @staticmethod
+    def _split_text_segments(text: str, max_chars: int = 80) -> list[str]:
+        """Split very long text along sentence boundaries so CosyVoice Flow DiT stays within edge GPU RAM."""
+        stripped = text.strip()
+        if len(stripped) <= max_chars:
+            return [stripped]
+
+        # 1. Split by sentence-ending punctuation first
+        parts = re.split(r"(?<=[。！？；!?;\n])", stripped)
+        sentences = [p.strip() for p in parts if p and p.strip()]
+
+        # 2. Sub-split any sentence still longer than max_chars by commas/pauses
+        refined: list[str] = []
+        for sent in sentences:
+            if len(sent) <= max_chars:
+                refined.append(sent)
+                continue
+            sub_parts = re.split(r"(?<=[，,、：:])", sent)
+            buf = ""
+            for sp in sub_parts:
+                sp = sp.strip()
+                if not sp:
+                    continue
+                if buf and len(buf) + len(sp) > max_chars:
+                    refined.append(buf)
+                    buf = sp
+                else:
+                    buf += sp
+            if buf:
+                refined.append(buf)
+
+        # 3. Merge tiny trailing fragments (< 6 chars) with neighbor when safe
+        merged: list[str] = []
+        for seg in refined:
+            if merged and len(merged[-1]) + len(seg) <= max_chars:
+                merged[-1] += seg
+            else:
+                merged.append(seg)
+        return merged or [stripped]
 
     def _ensure_zero_shot_spk_cached(self, voice: VoiceRecord, prompt_text: str) -> str:
         sig = f"{voice.updated_at.isoformat()}|{prompt_text}|{voice.clip_path}"
@@ -887,60 +1017,105 @@ class CosyVoiceEngine(BaseTTSEngine):
 
             t0 = time.perf_counter()
             sr = int(getattr(self._model, "sample_rate", TARGET_SAMPLE_RATE))
-            clip_path = str(voice.clip_path)
             clean_instruct = (instruct or "").strip()
             ref_text = voice.ref_text.strip()
-            has_tags = _has_cosyvoice_inline_tags(text)
-
-            if clean_instruct and hasattr(self._model, "inference_instruct2"):
-                mode = "instruct2"
-                instruct_text = self._format_instruct_text(clean_instruct)
-                gen = self._call_with_supported_kwargs(
-                    self._model.inference_instruct2,
-                    text,
-                    instruct_text,
-                    clip_path,
-                    stream=False,
-                    speed=speed,
-                )
-            elif (not ref_text or has_tags) and hasattr(self._model, "inference_cross_lingual"):
-                mode = "cross_lingual"
-                cross_text = self._format_cross_lingual_text(text)
-                gen = self._call_with_supported_kwargs(
-                    self._model.inference_cross_lingual,
-                    cross_text,
-                    clip_path,
-                    stream=False,
-                    speed=speed,
-                )
-            else:
-                mode = "zero_shot"
-                prompt_text = self._format_prompt_text(ref_text)
-                cached_spk_id = self._ensure_zero_shot_spk_cached(voice, prompt_text)
-                if cached_spk_id:
-                    gen = self._call_with_supported_kwargs(
-                        self._model.inference_zero_shot,
-                        text,
-                        "",
-                        "",
-                        zero_shot_spk_id=cached_spk_id,
-                        stream=False,
-                        speed=speed,
-                    )
-                else:
-                    gen = self._call_with_supported_kwargs(
-                        self._model.inference_zero_shot,
-                        text,
-                        prompt_text,
-                        clip_path,
-                        stream=False,
-                        speed=speed,
-                    )
+            segments = self._split_text_segments(text, max_chars=80)
 
             chunks: list[np.ndarray] = []
-            for item in gen:
-                speech = item["tts_speech"] if isinstance(item, dict) else item
-                chunks.append(_tensor_to_mono_float32(speech))
+            mode = "zero_shot"
+            try:
+                import torch
+
+                ctx = torch.inference_mode()
+            except Exception:
+                from contextlib import nullcontext
+
+                ctx = nullcontext()
+
+            try:
+                with ctx:
+                    for seg_idx, seg_text in enumerate(segments):
+                        has_tags = _has_cosyvoice_inline_tags(seg_text)
+                        if clean_instruct and hasattr(self._model, "inference_instruct2"):
+                            mode = "instruct2"
+                            prompt_wav = self._get_prompt_wav_path(voice, max_seconds=10.0)
+                            instruct_text = self._format_instruct_text(clean_instruct)
+                            gen = self._call_with_supported_kwargs(
+                                self._model.inference_instruct2,
+                                seg_text,
+                                instruct_text,
+                                prompt_wav,
+                                stream=False,
+                                speed=speed,
+                            )
+                        elif (not ref_text or has_tags) and hasattr(self._model, "inference_cross_lingual"):
+                            mode = "cross_lingual"
+                            prompt_wav = self._get_prompt_wav_path(voice, max_seconds=10.0)
+                            cross_text = self._format_cross_lingual_text(seg_text)
+                            gen = self._call_with_supported_kwargs(
+                                self._model.inference_cross_lingual,
+                                cross_text,
+                                prompt_wav,
+                                stream=False,
+                                speed=speed,
+                            )
+                        else:
+                            mode = "zero_shot"
+                            prompt_text = self._format_prompt_text(ref_text)
+                            cached_spk_id = self._ensure_zero_shot_spk_cached(voice, prompt_text)
+                            if cached_spk_id:
+                                gen = self._call_with_supported_kwargs(
+                                    self._model.inference_zero_shot,
+                                    seg_text,
+                                    "",
+                                    "",
+                                    zero_shot_spk_id=cached_spk_id,
+                                    stream=False,
+                                    speed=speed,
+                                )
+                            else:
+                                gen = self._call_with_supported_kwargs(
+                                    self._model.inference_zero_shot,
+                                    seg_text,
+                                    prompt_text,
+                                    str(voice.clip_path),
+                                    stream=False,
+                                    speed=speed,
+                                )
+
+                        seg_chunks: list[np.ndarray] = []
+                        for item in gen:
+                            speech = item["tts_speech"] if isinstance(item, dict) else item
+                            seg_chunks.append(_tensor_to_mono_float32(speech))
+                        if seg_chunks:
+                            chunks.extend(seg_chunks)
+                            if seg_idx < len(segments) - 1:
+                                # Brief natural pause between split segments
+                                chunks.append(np.zeros(int(sr * 0.12), dtype=np.float32))
+                        try:
+                            import torch
+
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "NVML_SUCCESS" in msg or "out of memory" in msg.lower():
+                    raise RuntimeError(
+                        "CUDA/Jetson unified memory OOM during CosyVoice synthesis. "
+                        "Try shorter text, ensure no other TTS model is loaded simultaneously, or retry."
+                    ) from exc
+                raise
+            finally:
+                gc.collect()
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
 
             if not chunks:
                 raise RuntimeError("CosyVoice synthesis returned no audio frames.")
@@ -955,10 +1130,11 @@ class CosyVoiceEngine(BaseTTSEngine):
                 audio_duration=round(len(audio) / sr, 3),
             )
             logger.info(
-                "Synthesized voice=%s backend=%s mode=%s audio=%.2fs gen=%.2fs rtf=%.2fx",
+                "Synthesized voice=%s backend=%s mode=%s segments=%d audio=%.2fs gen=%.2fs rtf=%.2fx",
                 voice.id,
                 self.engine_name,
                 mode,
+                len(segments),
                 result.audio_duration,
                 result.generation_seconds,
                 result.rtf,
